@@ -1,0 +1,51 @@
+use super::*;
+
+#[test]
+fn input_preserves_binary_and_paste_bytes() {
+    let event = Event::Input((0..=255).collect());
+    assert_eq!(decode::<Event>(&encode(&event).unwrap()).unwrap(), event);
+}
+
+#[test]
+fn decoding_requires_exactly_one_message() {
+    let mut buf = encode(&Event::Ack(177)).unwrap();
+    for n in 0..buf.len() {
+        assert!(decode::<Event>(&buf[..n]).is_err());
+    }
+    buf.push(0);
+    assert!(decode::<Event>(&buf).is_err());
+}
+
+#[test]
+fn terminal_bounds_cover_width_height_and_area() {
+    for (cols, rows) in [(0, 1), (80, 0), (513, 1), (1, 257), (512, 129)] {
+        assert!(Size::new(cols, rows).is_err());
+    }
+    assert!(Size::new(512, 128).is_ok());
+}
+
+fn frame(text: &str) -> Frame {
+    Frame::new(30, 28, Size::new(80, 24).unwrap(), text.into()).unwrap()
+}
+
+#[test]
+fn both_compressed_and_literal_frames_round_trip() {
+    for text in [String::new(), "λ\x1b[0m".into(), "hello world".repeat(5000)] {
+        let bytes = encode(&frame(&text)).unwrap();
+        if text.len() > 100 {
+            assert!(bytes.len() < text.len() / 10);
+        }
+        let f = decode::<Frame>(&bytes).unwrap();
+        assert_eq!((f.id, f.base), (30, 28));
+        assert_eq!(f.unpack().unwrap(), text.as_bytes());
+    }
+}
+
+#[test]
+fn invalid_lz4_sizes_fail_before_use() {
+    let mut f = frame(&"r".repeat(512));
+    f.raw_len += 1;
+    assert!(f.clone().unpack().is_err());
+    f.raw_len = u32::MAX;
+    assert!(f.unpack().is_err());
+}

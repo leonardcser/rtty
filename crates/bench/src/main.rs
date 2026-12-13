@@ -1,0 +1,214 @@
+mod measure;
+mod workload;
+use anyhow::{Context, Result, ensure};
+use clap::{Args, Parser, ValueEnum};
+use portable_pty::CommandBuilder;
+use std::{env, path::PathBuf};
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum Target {
+    Direct,
+    Native,
+    Screen,
+    Mosh,
+    Ssh,
+}
+
+#[derive(Args)]
+struct Plan {
+    /// Number of serialized input round trips
+    #[arg(long,default_value_t=40,value_parser=clap::value_parser!(u32).range(1..=99999))]
+    samples: u32,
+    /// Idle time before each unloaded key; excluded from measured latency
+    #[arg(long, default_value_t = 0)]
+    gap_ms: u32,
+    /// Frames per animation scenario
+    #[arg(long,default_value_t=180,value_parser=clap::value_parser!(u32).range(2..=99999))]
+    frames: u32,
+    /// Workload rate and RTTY screen cap
+    #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u32).range(1..=120))]
+    fps: u32,
+}
+
+#[derive(Parser)]
+#[command(about = "Compare remote terminal clients in a 100x30 PTY")]
+struct Cli {
+    #[arg(long, hide = true)]
+    worker: bool,
+    /// Remote destination (requires rtty-bench in PATH except for --startup)
+    #[arg(long)]
+    host: Option<String>,
+    /// Local defaults: direct,native,screen. Remote defaults: native,screen,ssh,mosh
+    #[arg(long, value_delimiter = ',', value_enum)]
+    targets: Vec<Target>,
+    /// Measure launch to first remote output only, over N independent sessions
+    #[arg(long, value_name="N", value_parser=clap::value_parser!(u32).range(2..=1000))]
+    startup: Option<u32>,
+    /// Repeat the comparison, rotating which target goes first
+    #[arg(long, default_value_t=1, value_parser=clap::value_parser!(u32).range(1..=100))]
+    rounds: u32,
+    #[command(flatten)]
+    plan: Plan,
+}
+
+// Keep the PTY alive until the observer confirms the marker. A fixed shell
+// probe avoids requiring a separate benchmark binary on the remote PATH.
+const PROBE: &str = r#"printf "\033[HK0000000000K"; read -r reply"#;
+
+fn command(
+    target: Target,
+    host: Option<&str>,
+    plan: &Plan,
+    startup: bool,
+) -> Result<CommandBuilder> {
+    let exe = env::current_exe()?;
+    let worker = if startup {
+        PathBuf::from("sh")
+    } else if host.is_some() {
+        PathBuf::from("rtty-bench")
+    } else {
+        exe.clone()
+    };
+    let mut cmd = match target {
+        Target::Direct => {
+            ensure!(host.is_none(), "direct is local only");
+            CommandBuilder::new(&worker)
+        }
+        Target::Native | Target::Screen => {
+            let mut cmd = CommandBuilder::new(exe.with_file_name("rtty"));
+            if matches!(target, Target::Screen) {
+                cmd.args(["--mode", "screen", "--fps", &plan.fps.to_string()]);
+            }
+            cmd.args([host.unwrap_or("--local"), "--"]);
+            cmd.arg(&worker);
+            cmd
+        }
+        Target::Mosh => {
+            let mut cmd = CommandBuilder::new("mosh");
+            if host.is_none() {
+                cmd.arg("--local");
+            }
+            cmd.args([
+                "--predict=never",
+                "--no-ssh-pty",
+                "--",
+                host.unwrap_or("127.0.0.1"),
+            ]);
+            cmd.arg(&worker);
+            cmd
+        }
+        Target::Ssh => {
+            let mut cmd = CommandBuilder::new("ssh");
+            cmd.args([
+                "-tt",
+                "-oBatchMode=yes",
+                "--",
+                host.context("ssh requires --host")?,
+            ]);
+            if !startup {
+                cmd.arg("rtty-bench");
+            }
+            cmd
+        }
+    };
+    cmd.env("TERM", "xterm-256color");
+    if startup {
+        // SSH joins command arguments into a single shell command.
+        if matches!(target, Target::Ssh) {
+            cmd.arg(format!("sh -c '{PROBE}'"));
+        } else {
+            cmd.args(["-c", PROBE]);
+        }
+        return Ok(cmd);
+    }
+    cmd.args([
+        "--worker",
+        "--samples",
+        &plan.samples.to_string(),
+        "--frames",
+        &plan.frames.to_string(),
+        "--fps",
+        &plan.fps.to_string(),
+    ]);
+    Ok(cmd)
+}
+
+fn motion(label: &str, motion: &measure::Motion, frames: u32) -> String {
+    let value = |n: Option<f64>| n.map_or_else(|| "n/a".to_owned(), |n| format!("{n:.2}"));
+    format!(
+        "{label} {} fps, {}/{} seen, gap p95/max {}/{} ms",
+        value(motion.fps),
+        motion.seen,
+        frames,
+        value(motion.gap_p95),
+        value(motion.gap_max)
+    )
+}
+
+fn run(target: Target, args: &Cli) -> Result<String> {
+    let cmd = || {
+        command(
+            target,
+            args.host.as_deref(),
+            &args.plan,
+            args.startup.is_some(),
+        )
+    };
+    if let Some(n) = args.startup {
+        let (first, p50, p95) = measure::startup(n, cmd)?;
+        return Ok(format!(
+            "first {first:.2} ms, repeat p50/p95 {p50:.2}/{p95:.2} ms"
+        ));
+    }
+    let s = measure::run(cmd()?, &args.plan)?;
+    Ok(format!(
+        "key p50/p95/p99 {:.2}/{:.2}/{:.2} ms, loaded p50/p95 {:.2}/{:.2} ms, {:.1} PTY KiB\n         {}\n         {}",
+        s.p50,
+        s.p95,
+        s.p99,
+        s.loaded_p50,
+        s.loaded_p95,
+        s.kib,
+        motion("sparse", &s.sparse, args.plan.frames),
+        motion("dense ", &s.dense, args.plan.frames)
+    ))
+}
+
+fn main() -> Result<()> {
+    let mut args = Cli::parse();
+    if args.worker {
+        return workload::run(&args.plan);
+    }
+    if args.targets.is_empty() {
+        args.targets = if args.host.is_some() {
+            vec![Target::Native, Target::Screen, Target::Ssh, Target::Mosh]
+        } else {
+            vec![Target::Direct, Target::Native, Target::Screen]
+        };
+    }
+    if let Some(n) = args.startup {
+        println!("Startup: {n} launches per target per round");
+    } else {
+        let p = &args.plan;
+        println!(
+            "{} keys ({} ms unloaded gap), {} frames at {} Hz",
+            p.samples, p.gap_ms, p.frames, p.fps
+        );
+    }
+    let mut failed = false;
+    for round in 1..=args.rounds {
+        println!("Round {round}/{}", args.rounds);
+        for &target in &args.targets {
+            match run(target, &args) {
+                Ok(row) => println!("{:<8} {row}", format!("{target:?}")),
+                Err(e) => {
+                    eprintln!("{target:?}: {e:#}");
+                    failed = true;
+                }
+            }
+        }
+        args.targets.rotate_left(1);
+    }
+    ensure!(!failed, "one or more scenarios failed");
+    Ok(())
+}

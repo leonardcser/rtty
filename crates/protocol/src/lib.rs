@@ -1,0 +1,173 @@
+//! Versioned bootstrap, ordered client events and independently decodable updates.
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{net::SocketAddr, num::NonZeroU16};
+
+pub const VERSION: u16 = 1;
+pub const MAX_INPUT: usize = 8192;
+pub const MAX_CONTROL: usize = 16 * 1024;
+pub const MAX_PACKET: usize = 4 * 1024 * 1024;
+const MAX_TEXT: usize = 3 * 1024 * 1024;
+
+// Never derive Debug for either message carrying the one-use credential.
+#[derive(Serialize, Deserialize)]
+pub struct Ticket {
+    pub version: u16,
+    pub address: SocketAddr,
+    pub certificate: Vec<u8>,
+    pub token: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Hello {
+    pub version: u16,
+    pub proof: [u8; 32],
+    pub options: Options,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Options {
+    pub size: Size,
+    pub mode: Mode,
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Mode {
+    Native { term: String, colorterm: String },
+    Screen { fps: u16 },
+}
+
+impl Options {
+    pub fn validate(&self) -> Result<()> {
+        self.size.validate()?;
+        ensure!(
+            self.command.len() <= 256
+                && self.command.iter().map(|s| s.len() + 1).sum::<usize>() <= 8192,
+            "command exceeds bootstrap limit"
+        );
+        match &self.mode {
+            Mode::Native { term, colorterm } => {
+                ensure!(!term.is_empty(), "missing TERM");
+                for value in [term, colorterm] {
+                    ensure!(
+                        value.len() <= 80
+                            && value
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"+._-".contains(&b)),
+                        "invalid terminal capability"
+                    );
+                }
+            }
+            Mode::Screen { fps } => ensure!((1..=120).contains(fps), "invalid frame rate"),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    pub cols: NonZeroU16,
+    pub rows: NonZeroU16,
+    pub pixel_width: u16,
+    pub pixel_height: u16,
+}
+
+impl Size {
+    pub fn new(cols: u16, rows: u16) -> Result<Self> {
+        let size = Self {
+            cols: cols.try_into()?,
+            rows: rows.try_into()?,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        size.validate()?;
+        Ok(size)
+    }
+
+    pub fn validate(self) -> Result<()> {
+        let (w, h) = (self.cols.get(), self.rows.get());
+        ensure!(
+            w <= 512 && h <= 256 && u32::from(w) * u32::from(h) <= 65536,
+            "terminal too large: {w}x{h}"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum Event {
+    Input(Vec<u8>),
+    Resize(Size),
+    Ack(u64),
+    Resync,
+    Disconnect,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Reply {
+    Output(Vec<u8>),
+    Frame(Frame),
+    Exit(u32),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Frame {
+    pub id: u64,
+    /// Zero identifies a full snapshot; otherwise this names a retained screen.
+    pub base: u64,
+    pub size: Size,
+    raw_len: u32,
+    payload: Vec<u8>,
+}
+
+impl Frame {
+    pub fn new(id: u64, base: u64, size: Size, text: String) -> Result<Self> {
+        ensure!(text.len() <= MAX_TEXT, "screen exceeds protocol limit");
+        let mut raw_len = 0;
+        let mut payload = text.into_bytes();
+        if payload.len() >= 128 {
+            let compressed = lz4_flex::compress(&payload);
+            if compressed.len() < payload.len() {
+                raw_len = payload.len() as u32;
+                payload = compressed;
+            }
+        }
+        Ok(Self {
+            id,
+            base,
+            size,
+            raw_len,
+            payload,
+        })
+    }
+
+    pub fn unpack(self) -> Result<Vec<u8>> {
+        ensure!(
+            self.raw_len as usize <= MAX_TEXT && self.payload.len() <= MAX_TEXT,
+            "oversize screen"
+        );
+        if self.raw_len == 0 {
+            return Ok(self.payload);
+        }
+        let bytes = lz4_flex::decompress(&self.payload, self.raw_len as usize)?;
+        ensure!(
+            bytes.len() == self.raw_len as usize,
+            "incomplete compressed screen"
+        );
+        Ok(bytes)
+    }
+}
+
+pub fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+    Ok(postcard::to_stdvec(value)?)
+}
+
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let (value, trailing) = postcard::take_from_bytes(bytes)?;
+    ensure!(trailing.is_empty(), "trailing message data");
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests;

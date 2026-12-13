@@ -1,0 +1,100 @@
+use super::*;
+use rtty_protocol::{Mode, Size};
+fn options() -> Options {
+    Options {
+        size: Size::new(80, 24).unwrap(),
+        mode: Mode::Screen { fps: 60 },
+        command: vec![],
+    }
+}
+
+async fn listener() -> (Listener, Ticket) {
+    let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut bytes = vec![];
+    listener.bootstrap(&mut bytes).unwrap();
+    let ticket = read_ticket(&mut bytes.as_slice()).await.unwrap();
+    (listener, ticket)
+}
+
+#[tokio::test]
+async fn hybrid_session_authenticates_and_delivers_input() {
+    let (server, ticket) = listener().await;
+    let size = Size::new(80, 24).unwrap();
+    let (client, accepted) = tokio::join!(Client::connect(ticket, options()), server.accept());
+    let mut client = client.unwrap();
+    let (server, negotiated) = accepted.unwrap();
+    assert_eq!(negotiated.size, size);
+    assert!(matches!(negotiated.mode, Mode::Screen { fps: 60 }));
+    let (mut session, writer) = server.start();
+    let task = tokio::spawn(writer);
+    client.send(Event::Input(vec![0, 1, 255])).await.unwrap();
+    assert_eq!(
+        session.event().await.unwrap(),
+        Event::Input(vec![0, 1, 255])
+    );
+    assert!(
+        session
+            .publish(Frame::new(2, 1, size, "hello".into()).unwrap(), None)
+            .unwrap()
+    );
+    assert!(matches!(client.recv().await.unwrap(),Reply::Frame(f) if f.id==2));
+    assert!(
+        !session
+            .publish(Frame::new(3, 0, size, "final".into()).unwrap(), Some(42))
+            .unwrap()
+    );
+    assert!(matches!(client.recv().await.unwrap(),Reply::Frame(f) if f.id==3));
+    assert!(matches!(client.recv().await.unwrap(), Reply::Exit(42)));
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn classical_only_server_is_accepted_unless_pq_is_required() {
+    for strict in [false, true] {
+        let (server, mut ticket) = listener().await;
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let (cfg, cert) = security::server_config(Arc::new(provider)).unwrap();
+        server.endpoint.set_server_config(Some(cfg));
+        ticket.certificate = cert;
+        let (client, accepted) = tokio::join!(
+            Client::connect_with_policy(ticket, options(), strict),
+            server.accept()
+        );
+        assert_eq!(accepted.is_ok(), !strict);
+        assert_eq!(client.is_ok(), !strict);
+        if let Err(err) = client {
+            assert!(!err.is::<QuicTimeout>());
+        }
+    }
+}
+
+#[tokio::test]
+async fn strict_client_connects_to_default_server() {
+    let (server, ticket) = listener().await;
+    let (client, accepted) = tokio::join!(
+        Client::connect_with_policy(ticket, options(), true),
+        server.accept()
+    );
+    assert!(client.is_ok() && accepted.is_ok());
+}
+
+#[tokio::test]
+async fn wrong_ticket_secret_is_rejected() {
+    let (server, mut ticket) = listener().await;
+    ticket.token[0] ^= 1;
+    let (client, accepted) = tokio::join!(Client::connect(ticket, options()), server.accept());
+    assert!(client.is_err());
+    assert!(matches!(accepted,Err(e) if e.to_string().contains("authentication failed")));
+}
+
+#[tokio::test]
+async fn untrusted_server_certificate_is_rejected() {
+    let (server, mut ticket) = listener().await;
+    ticket.certificate = security::server_config(security::provider(false))
+        .unwrap()
+        .1;
+    let (client, accepted) = tokio::join!(Client::connect(ticket, options()), server.accept());
+    assert!(client.is_err());
+    assert!(accepted.is_err());
+}

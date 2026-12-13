@@ -1,0 +1,14 @@
+[package]
+name = "rtty"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+crossterm = "0.29.0"
+rtty-protocol = { version = "0.1.0", path = "../protocol" }
+rtty-screen = { version = "0.1.0", path = "../screen" }
+rtty-server = { version = "0.1.0", path = "../server" }
+rtty-transport = { version = "0.1.0", path = "../transport" }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "signal", "time", "process", "io-util", "sync"] }
