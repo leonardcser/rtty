@@ -41,7 +41,7 @@ struct Args {
     /// Animation rate in screen mode (key responses may update sooner)
     #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u16).range(1..=120))]
     fps: u16,
-    /// Server UDP port (0 picks a free port)
+    /// Server UDP port (0 picks a free port in 60000-61000)
     #[arg(long, default_value_t = 0)]
     port: u16,
     /// Override advertised UDP address (loopback only with --local)

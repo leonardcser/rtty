@@ -38,10 +38,23 @@ pub struct Listener {
 }
 
 impl Listener {
-    pub fn bind(address: SocketAddr) -> Result<Self> {
+    /// Port zero selects a free port in the standard Mosh UDP range.
+    pub fn bind(mut address: SocketAddr) -> Result<Self> {
         let (mut config, certificate) = security::server_config(security::provider(false))?;
         config.transport_config(settings());
-        let endpoint = Endpoint::server(config, address)?;
+        let automatic = address.port() == 0;
+        let mut ports = 60000..=61000;
+        // Bind directly so concurrent sessions cannot claim the same free port.
+        let endpoint = loop {
+            if automatic {
+                address.set_port(ports.next().context("no free UDP port in 60000-61000")?);
+            }
+            match Endpoint::server(config.clone(), address) {
+                Ok(endpoint) => break endpoint,
+                Err(e) if automatic && e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(e) => return Err(e).with_context(|| format!("binding UDP {address}")),
+            }
+        };
         let mut token = [0; 32];
         getrandom::fill(&mut token)?;
         let ticket = Ticket {

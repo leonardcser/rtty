@@ -17,6 +17,16 @@ async fn listener() -> (Listener, Ticket) {
 }
 
 #[tokio::test]
+async fn automatic_ports_share_the_mosh_range_but_explicit_ports_are_exact() {
+    let (_first, a) = listener().await;
+    let (_second, b) = listener().await;
+    assert!((60000..=61000).contains(&a.address.port()));
+    assert!((60000..=61000).contains(&b.address.port()));
+    assert_ne!(a.address.port(), b.address.port());
+    assert!(Listener::bind(a.address).is_err());
+}
+
+#[tokio::test]
 async fn full_color_burst_larger_than_the_send_window_arrives_intact() {
     let (server, ticket) = listener().await;
     let mut opts = options();

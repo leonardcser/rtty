@@ -85,9 +85,10 @@ rtty --port 60001 user@host              # fix the UDP port
 rtty --mode screen --fps 120 user@host   # screen mode
 ```
 
-The server needs a reachable UDP port. By default it picks a free one. Behind
-NAT, forward the port and pass `--address <public-ip>`. SSH jump hosts do not
-forward UDP.
+Each session uses one UDP port. By default the server picks a free port in
+**60000-61000**, the same range as Mosh. If only one port is reachable, use
+`--port` to select it. Behind NAT, forward that port and pass
+`--address <public-ip>`. SSH jump hosts do not forward UDP.
 
 To try it without a remote machine, run `rtty --local`.
 
