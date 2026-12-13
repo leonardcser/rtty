@@ -1,29 +1,101 @@
-# RTTY - Remote TTY
+# RTTY
 
-Experimental Unix remote terminal, written in Rust. One client, one shell or command, one UDP port per session. No system service required.
+A remote terminal that stays responsive on bad networks and keeps your
+terminal's features working. Written in Rust.
 
-## Try it locally
+> **Experimental.** Not security audited.
 
-Use recent stable Rust, a C toolchain and CMake (AWS-LC). Run from a real terminal:
+## Why
+
+I spend most of my day in a terminal over SSH. SSH is reliable and universal,
+but it drops when your network changes. Mosh fixes that, but it gives up a lot
+of modern terminal features along the way.
+
+RTTY aims for the best of both: you log in over SSH, then the session moves to
+QUIC. You get roaming and fast, smooth output, and your terminal keeps working
+as it should.
+
+## Features
+
+- **Roaming.** Switch networks without restarting the shell while the QUIC
+  session is alive.
+- **Native terminal support.** Truecolor, hyperlinks, inline Kitty graphics and
+  synchronized updates.
+- **Uses your SSH setup.** Same keys, same known hosts, no new identity to
+  manage.
+- **Encrypted transport.** QUIC with TLS 1.3 prefers hybrid X25519MLKEM768
+  and allows X25519 for compatibility.
+- **No daemon.** The server starts on demand, one UDP port per session.
+
+## How it compares
+
+|                           | SSH                        | Mosh                                  | RTTY                                    |
+| ------------------------- | -------------------------- | ------------------------------------- | --------------------------------------- |
+| Roaming and reconnect     | No                         | Yes                                   | Yes                                     |
+| Transport                 | TCP                        | UDP, custom protocol                  | QUIC                                    |
+| Terminal features         | All                        | Limited to what its emulator supports | All in native mode                      |
+| Output model              | Every byte, in order       | Screen state, adaptive updates        | Your choice: every byte or screen diffs |
+| Login                     | SSH                        | SSH, then its own UDP session         | Plain SSH, then QUIC, with SSH fallback |
+
+What is different:
+
+- **Input and output.** Native mode handles keystrokes while output is in
+  flight. Visible replies still follow earlier output. Screen mode can send
+  the next redraw after a short input before the regular frame deadline.
+- **Two modes.** Native forwards raw bytes like SSH, so graphics, hyperlinks and
+  truecolor work. Screen skips obsolete frames like Mosh. Mosh has only the
+  second.
+- **Synchronized redraws.** Screen mode waits up to 150 ms for an application
+  to finish a synchronized update. This reduces partial redraws on terminals
+  that support DEC mode 2026.
+- **Lost updates are repaired.** Small diffs use unreliable datagrams. If one is
+  lost at the end of a burst, a reliable snapshot follows shortly after.
+
+## Benchmarks
+
+Loopback, 120 Hz, medians of 4 rounds. Mosh was a local fork. FPS here
+counts PTY updates between the first and last markers, not displayed frames.
+
+| Client      | Key latency (p50) | Latency under load (p95) | Dense redraw FPS |
+| ----------- | ----------------: | -----------------------: | ---------------: |
+| RTTY native |           0.28 ms |                  0.54 ms |              120 |
+| RTTY screen |           0.40 ms |                  0.89 ms |              120 |
+| Mosh        |          19.91 ms |                 21.93 ms |               49 |
+
+These are short spot checks on loopback, not real-world network results. See
+[BENCHMARKS.md](BENCHMARKS.md) for methodology and more numbers.
+
+## Install
+
+You need recent stable Rust, a C toolchain and CMake.
 
 ```sh
 cargo build --release --workspace --locked
-./target/release/rtty --local
-./target/release/rtty --local --mode screen --fps 60 --stats -- top
-./target/release/rtty --local -- sh -c 'printf "\033[2;3;38;2;200;130;255mDim italic RGB\033[0m\n"'
 ```
 
-`--local` uses a private subprocess pipe instead of SSH, but still uses real QUIC, authentication and a PTY on loopback. Type `exit` or press Ctrl-D at a shell prompt. Ctrl-] by itself disconnects and ends the session. Arguments after `--` are passed as argv without shell expansion.
+Install `target/release/rtty` on **both** machines, with matching versions. The
+remote binary must be on the SSH `PATH`.
 
-## Connect to another machine
+## Usage
 
-1. Build and install `target/release/rtty` on both machines. The remote binary must be on the noninteractive SSH `PATH`. Use matching versions. Verify the host key independently and add it to known_hosts before use. Check `ssh user@host 'rtty --version'`.
-2. Allow a UDP port from your client to the remote machine. By default the server chooses a free port on the address reported by `SSH_CONNECTION`. Specify `--port 60001` to fix the port. For NAT, forward that UDP port and pass `--address IP` to override the advertised IP. SSH jump hosts do not forward UDP automatically.
-3. Connect with `rtty user@host`, `rtty --port 60001 user@host` or `rtty --mode screen --fps 120 user@host -- htop`.
+```sh
+rtty user@host                           # open a shell
+rtty user@host -- htop                   # run a command
+rtty --port 60001 user@host              # fix the UDP port
+rtty --mode screen --fps 120 user@host   # screen mode
+```
+
+The server needs a reachable UDP port. By default it picks a free one. Behind
+NAT, forward the port and pass `--address <public-ip>`. SSH jump hosts do not
+forward UDP.
+
+To try it without a remote machine, run `rtty --local`.
+
+Press `Ctrl-]` to disconnect.
 
 ### Faster repeat logins
 
-RTTY honors OpenSSH connection sharing. To reuse authentication for two minutes after the last channel closes, put this host-specific block before broader defaults in the **client's** `~/.ssh/config` (replace `dev` with the host alias). Keep `~/.ssh` private to your user.
+Add this to the client's `~/.ssh/config` to reuse authentication:
 
 ```sshconfig
 Host dev
@@ -32,47 +104,57 @@ Host dev
     ControlPersist 2m
 ```
 
-The first connection still authenticates normally. Each login starts a new PTY and QUIC session. `--require-pq` always starts fresh SSH to enforce the exchange algorithm. `rtty --stats dev` reports bootstrap and QUIC time before shell startup.
+Repeat logins took about 40 ms in a loopback test. Network latency and
+shell startup still matter. `--require-pq` always starts a fresh SSH connection.
 
-### Display modes
+## Modes
 
-- **native** (default): reliable PTY bytes in both directions, including terminal queries, ANSI/SGR colors and styles, synchronized updates, hyperlinks and inline Kitty graphics. Uses the client's TERM, COLORTERM and cell/pixel geometry. The local terminal must support the sequences and the remote app may need the matching terminfo. Use direct image data, not remote file paths or shared memory. Native mode does not discard stale output; packet loss can stall later bytes.
-- **screen** (experimental): server emulates a VT text grid; client reconstructs retained states and renders diffs. ANSI, indexed/RGB colors, dim, italic, mouse modes and bracketed paste are supported within `vt100`'s capabilities. Not a graphics, scrollback or full escape-sequence emulator. `--fps 1..120` sets the animation rate (default 60); idle screens do not redraw. The first PTY write after a short input bypasses the frame timer. This is a heuristic, not speculative echo: the actual application response can still arrive later.
+| Mode                      | Best for            | Notes                                                                                                     |
+| ------------------------- | ------------------- | --------------------------------------------------------------------------------------------------------- |
+| **native** (default)      | Full fidelity       | Every byte is delivered in order. Packet loss can briefly stall output.                                   |
+| **screen** (experimental) | Lossy or slow links | The server tracks the screen and sends only changes. It can skip stale frames. No graphics or scrollback. |
 
-Both modes currently limit dimensions to 512 columns, 256 rows and 65,536 cells. Use a trusted server: native mode passes through control sequences including clipboard requests, subject to your terminal's own policies.
+For the smoothest redraws, use a terminal that supports synchronized output (DEC
+mode 2026).
 
-### Security and roaming
+## Security
 
-Remote launch uses OpenSSH with your configured connection sharing and key exchange policies. New connections require a known host key. With multiplexing, the existing master's authentication and host verification apply. Recent OpenSSH defaults prefer hybrid key exchange. No new identity keys are needed. SSH delivers an ephemeral certificate and random 256-bit secret. QUIC uses TLS 1.3, preferring X25519MLKEM768 with X25519 available for compatibility. Each endpoint proves possession of the secret with a role-specific HMAC over TLS exporter material. No early data.
+- SSH authenticates the connection and hands over a one-time certificate and
+  secret. No new keys needed.
+- QUIC uses TLS 1.3. Each side proves it knows the secret.
+- `--require-pq` enforces post-quantum key exchange for both SSH and QUIC.
+- Use a trusted server. Native mode passes control sequences through, including
+  clipboard requests.
 
-`--require-pq` restricts SSH to `mlkem768x25519-sha256` and QUIC to X25519MLKEM768. This protects key exchange, not identity signatures. The MVP has not been security audited.
+## Limitations
 
-If the initial QUIC handshake times out after five seconds, a native interactive login prints a warning and opens ordinary SSH instead. This keeps the same host-key and key exchange policy but loses QUIC roaming and RTTY-specific controls. Use `--quic-only` to opt out. Authentication failures, explicit commands, screen mode and established sessions never trigger a retry.
+- Sessions end when QUIC closes or after 15 minutes without traffic. There is no
+  reattach.
+- Input typed during an outage is queued and runs on recovery.
+- Only native interactive logins fall back to plain SSH on a five-second
+  initial QUIC timeout. Use `--quic-only` to disable this.
+- Servers that kill all processes on SSH logout are not supported.
+- The terminal must fit all three limits: 512 columns, 256 rows and 65,536 cells.
 
-The bootstrap channel closes after delivering the ticket. An SSH master may remain open according to your OpenSSH configuration. Keep the client running during a temporary outage or network change. QUIC keeps stream positions and keys, and probes new UDP routes after traffic stalls. The shell stays in the same PTY as long as the session survives. Idle timeout is 15 minutes without peer traffic. The server address must remain reachable. Server policies that kill all processes on SSH logout are incompatible. Typing during an outage may queue input that will execute on recovery. There is no persistent session registry, client restart/reattach or resumption after QUIC closes.
+## How it works
 
-### Crates
+SSH starts the remote server and exchanges a secret. The client then connects
+over QUIC for the session. Native mode forwards the raw PTY stream. Screen mode
+sends diffs against the last state the client acknowledged.
 
-| Path | Responsibility |
-| --- | --- |
-| `crates/cli` | `rtty`, SSH launch, raw mode, keyboard and resize |
-| `crates/protocol` | Bounded message format, dimensions, events, LZ4 frames |
-| `crates/transport` | QUIC/TLS, session authentication, migration, stream and datagram I/O |
-| `crates/server` | PTY lifecycle, shell, output scheduling |
-| `crates/screen` | Server VT state, ACK-based diffs, client replica |
-| `crates/bench` | PTY comparison runner and workload |
+| Crate       | Role                               |
+| ----------- | ---------------------------------- |
+| `cli`       | Client, SSH launch, raw mode       |
+| `protocol`  | Message format and compression     |
+| `transport` | QUIC, TLS, authentication, roaming |
+| `server`    | PTY and shell                      |
+| `screen`    | Screen state and diffs             |
+| `bench`     | Benchmark runner                   |
 
-Screen updates are computed against an acknowledged state retained in a 24-frame history, not the previous transmitted frame. Small deltas use QUIC datagrams. Snapshots and large deltas use a reliable stream with one replaceable pending update. Stale frames are ignored. A lost final datagram is repaired with a reliable snapshot after a short ACK timeout. Input and resize events use the reliable return direction independently of the screen timer.
-
-## Tests and benchmarks
+## Development
 
 ```sh
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
-./target/release/rtty-bench --startup 21 --host user@host --targets native,ssh
-./target/release/rtty-bench --targets direct,native,screen,mosh --rounds 4
-./target/release/rtty-bench --host user@host --samples 100 --frames 180 --rounds 4
 ```
-
-See [benchmarks](BENCHMARKS.md) for methodology, prerequisites and limitations.

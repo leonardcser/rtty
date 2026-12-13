@@ -116,6 +116,35 @@ fn screen_preserves_dim_italic_and_both_color_palettes() {
 }
 
 #[test]
+fn synchronized_redraws_can_span_pty_reads() {
+    let mut t = Terminal::new(size());
+    assert_eq!(t.process(b"\x1b[?2026$p"), b"\x1b[?2026;2$y");
+    t.process(b"\x1b[?202");
+    assert!(!t.holding_redraw());
+    t.process(b"6h\x1b[2Jhello");
+    assert!(t.holding_redraw());
+    assert_eq!(t.process(b"\x1b[?2026$p"), b"\x1b[?2026;1$y");
+    assert_eq!(t.process(b"\x1b[5n\x1b[?2026"), b"\x1b[0n");
+    assert!(t.holding_redraw());
+    t.process(b"l");
+    assert!(!t.holding_redraw());
+}
+
+#[test]
+fn adjacent_redraws_publish_only_the_completed_screen() {
+    let mut t = Terminal::new(size());
+    t.process(b"\x1b[?2026hfirst\x1b[?2026l\x1b[?2026h\rhalf");
+    assert!(!t.holding_redraw());
+    let mut r = Replica::default();
+    render(&mut r, t.frame(false).unwrap());
+    assert_eq!(r.history.get(r.id).unwrap().contents(), "first");
+    assert!(t.holding_redraw());
+    t.process(b"way\x1b[?2026l");
+    render(&mut r, t.frame(false).unwrap());
+    assert_eq!(r.history.get(r.id).unwrap().contents(), "halfway");
+}
+
+#[test]
 fn terminal_queries_are_answered_and_clipboard_is_not_forwarded() {
     let mut t = Terminal::new(size());
     assert!(t.process(b"hello\x1b[").is_empty());

@@ -1,8 +1,8 @@
 use anyhow::{Result, ensure};
-use rtty_protocol::{decode, encode};
+use rtty_protocol::{decode, encode_framed};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt},
     sync::mpsc,
 };
 
@@ -14,10 +14,9 @@ pub async fn read<T: DeserializeOwned>(r: &mut (impl AsyncRead + Unpin), max: us
     decode(&buf)
 }
 
-pub async fn write(w: &mut (impl AsyncWrite + Unpin), message: &impl Serialize) -> Result<()> {
-    let buf = encode(message)?;
-    w.write_u32(buf.len().try_into()?).await?;
-    w.write_all(&buf).await?;
+pub async fn write(w: &mut quinn::SendStream, message: &impl Serialize) -> Result<()> {
+    // One wakeup for the prefix and body. Quinn takes ownership of the bytes.
+    w.write_chunk(encode_framed(message)?.into()).await?;
     Ok(())
 }
 
@@ -57,9 +56,8 @@ mod tests {
     }
     #[tokio::test]
     async fn messages_have_distinct_boundaries() {
-        let mut data = vec![];
-        write(&mut data, &42u8).await.unwrap();
-        write(&mut data, &43u8).await.unwrap();
+        let mut data = encode_framed(&42u8).unwrap();
+        data.extend(encode_framed(&43u8).unwrap());
         let mut src = data.as_slice();
         assert_eq!(read::<u8>(&mut src, 10).await.unwrap(), 42);
         assert_eq!(read::<u8>(&mut src, 10).await.unwrap(), 43);

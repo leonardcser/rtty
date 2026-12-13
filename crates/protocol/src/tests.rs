@@ -7,6 +7,18 @@ fn input_preserves_binary_and_paste_bytes() {
 }
 
 #[test]
+fn native_output_preserves_postcard_wire_format() {
+    let data: Vec<u8> = (0..=255).cycle().take(16384).collect();
+    let mut bytes = vec![0]; // Output variant
+    bytes.extend(encode(&data).unwrap());
+    assert_eq!(encode(&Reply::Output(data.clone())).unwrap(), bytes);
+    let Reply::Output(output) = decode(&bytes).unwrap() else {
+        panic!()
+    };
+    assert_eq!(output, data);
+}
+
+#[test]
 fn decoding_requires_exactly_one_message() {
     let mut buf = encode(&Event::Ack(177)).unwrap();
     for n in 0..buf.len() {

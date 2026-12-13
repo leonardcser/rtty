@@ -106,7 +106,7 @@ pub enum Event {
 
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
-    Output(Vec<u8>),
+    Output(#[serde(with = "serde_bytes")] Vec<u8>),
     Frame(Frame),
     Exit(u32),
 }
@@ -118,6 +118,7 @@ pub struct Frame {
     pub base: u64,
     pub size: Size,
     raw_len: u32,
+    #[serde(with = "serde_bytes")]
     payload: Vec<u8>,
 }
 
@@ -161,6 +162,13 @@ impl Frame {
 
 pub fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     Ok(postcard::to_stdvec(value)?)
+}
+
+pub fn encode_framed(value: &impl Serialize) -> Result<Vec<u8>> {
+    let mut buf = postcard::to_extend(value, vec![0; 4])?;
+    let len = u32::try_from(buf.len() - 4)?;
+    buf[..4].copy_from_slice(&len.to_be_bytes());
+    Ok(buf)
 }
 
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {

@@ -48,6 +48,20 @@ fn output(bytes: &[u8]) -> io::Result<()> {
     stdout.flush()
 }
 
+fn repaint(text: &str) -> io::Result<usize> {
+    if text.is_empty() {
+        return Ok(0);
+    }
+    let mut stdout = io::stdout().lock();
+    let begin = b"\x1b[?2026h";
+    let end = b"\x1b[?2026l";
+    stdout.write_all(begin)?;
+    stdout.write_all(text.as_bytes())?;
+    stdout.write_all(end)?;
+    stdout.flush()?;
+    Ok(begin.len() + text.len() + end.len())
+}
+
 fn keyboard() -> mpsc::Receiver<io::Result<Vec<u8>>> {
     let (tx, rx) = mpsc::channel(8);
     // Dedicated thread: blocking tokio stdin would stall runtime shutdown.
@@ -101,8 +115,7 @@ pub async fn interact(mut client: Client, mode: Display, stats: bool) -> Result<
                     let id=frame.id;
                     match replica.apply(frame)? {
                         Update::Render(text)=>{
-                            output(text.as_bytes())?;
-                            bytes+=text.len();
+                            bytes += repaint(&text)?;
                             frames+=1;
                             resync=false;
                             client.send(Event::Ack(id)).await?;

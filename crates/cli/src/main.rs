@@ -44,8 +44,8 @@ struct Args {
     /// Server UDP port (0 picks a free port)
     #[arg(long, default_value_t = 0)]
     port: u16,
-    /// Override advertised UDP address (for NAT)
-    #[arg(long, conflicts_with = "local")]
+    /// Override advertised UDP address (loopback only with --local)
+    #[arg(long)]
     address: Option<IpAddr>,
     /// Print startup timings and session counters
     #[arg(long)]
@@ -73,6 +73,10 @@ async fn main() -> Result<ExitCode> {
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "rtty requires an interactive terminal"
+    );
+    ensure!(
+        !args.local || args.address.is_none_or(|ip| ip.is_loopback()),
+        "--local requires a loopback address"
     );
     let mode = match args.mode {
         Display::Screen => Mode::Screen { fps: args.fps },

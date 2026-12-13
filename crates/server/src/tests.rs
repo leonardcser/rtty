@@ -46,6 +46,23 @@ async fn native_preserves_rgb_dim_italics_osc8_and_kitty_apc() {
 }
 
 #[tokio::test]
+async fn native_disconnect_does_not_require_draining_output() {
+    let (mut client, server) = session(native_mode(), "exec yes").await;
+    let disconnect = async {
+        assert!(matches!(client.recv().await.unwrap(), Reply::Output(_)));
+        // Leave the receive queue unread while the child writes indefinitely.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        client.send(Event::Disconnect).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(server, disconnect);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn native_delivers_resize_before_following_input() {
     let (mut client, server) =
         session(native_mode(), "read word; stty size; printf '%s' \"$word\"").await;

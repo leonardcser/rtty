@@ -14,6 +14,7 @@ struct Schedule {
     dirty: bool,
     full: bool,
     repair: Option<(u64, Instant)>,
+    sync_deadline: Option<Instant>,
 }
 
 impl Schedule {
@@ -24,11 +25,24 @@ impl Schedule {
             dirty: true,
             full: true,
             repair: None,
+            sync_deadline: None,
         }
+    }
+    // DEC 2026 can span many PTY reads. Never let a missing end sequence
+    // stall the display indefinitely, even if output keeps arriving.
+    fn redraw(&mut self, synchronized: bool, now: Instant) -> bool {
+        self.dirty = true;
+        if !synchronized {
+            self.sync_deadline = None;
+            return true;
+        }
+        now >= *self
+            .sync_deadline
+            .get_or_insert(now + Duration::from_millis(150))
     }
     fn deadline(&self) -> Option<Instant> {
         if self.dirty {
-            Some(self.next)
+            Some(self.next.max(self.sync_deadline.unwrap_or(self.next)))
         } else {
             self.repair.map(|(_, at)| at)
         }
@@ -54,7 +68,13 @@ impl Schedule {
     }
 }
 
-pub async fn run(server: Server, mut pty: Pty, size: Size, fps: u16) -> Result<()> {
+pub async fn run(
+    server: Server,
+    mut pty: Pty,
+    mut output: crate::pty::Output,
+    size: Size,
+    fps: u16,
+) -> Result<()> {
     let (mut session, writer) = server.start();
     tokio::pin!(writer);
     let mut term = Terminal::new(size);
@@ -64,7 +84,7 @@ pub async fn run(server: Server, mut pty: Pty, size: Size, fps: u16) -> Result<(
         let deadline = clock.deadline();
         tokio::select! {
             result = &mut writer => return result,
-            event = session.event() => {
+            event = session.events.recv() => {
                 match event? {
                     Event::Input(bytes) => {
                         // PTYs don't label replies. Give the next write after a
@@ -84,14 +104,16 @@ pub async fn run(server: Server, mut pty: Pty, size: Size, fps: u16) -> Result<(
                 }
                 continue;
             }
-            output = pty.output.recv() => {
+            output = output.recv() => {
                 let Some(bytes) = output else {
                     session.publish(term.frame(true)?,Some(pty.exit_code()?))?;
                     return writer.await;
                 };
                 let response = term.process(&bytes?);
                 if !response.is_empty() { pty.write(response).await?; }
-                clock.dirty = true;
+                if !clock.redraw(term.holding_redraw(), Instant::now()) {
+                    continue;
+                }
                 if !std::mem::take(&mut awaiting_response) {continue;}
             }
             _ = async {sleep_until(deadline.unwrap()).await}, if deadline.is_some() => {}
@@ -99,13 +121,30 @@ pub async fn run(server: Server, mut pty: Pty, size: Size, fps: u16) -> Result<(
         let frame = term.frame(clock.full || !clock.dirty)?;
         let id = frame.id;
         let unreliable = session.publish(frame, None)?;
-        clock.sent(id, unreliable, session.retry_delay(), Instant::now());
+        let now = Instant::now();
+        clock.sent(id, unreliable, session.retry_delay(), now);
+        // A published snapshot can already have a partial successor.
+        if term.holding_redraw() && clock.sync_deadline.is_none() {
+            clock.redraw(true, now);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn synchronized_writes_hold_redraws_until_end_or_fixed_deadline() {
+        let mut c = Schedule::new(120);
+        let start = c.next;
+        assert!(!c.redraw(true, start));
+        let deadline = c.deadline().unwrap();
+        assert!(!c.redraw(true, start + Duration::from_millis(50)));
+        assert_eq!(c.deadline(), Some(deadline));
+        assert!(c.redraw(true, deadline));
+        assert!(c.redraw(false, deadline));
+        assert_eq!(c.deadline(), Some(start));
+    }
     #[test]
     fn jitter_does_not_accumulate_and_idle_time_cannot_bank_frames() {
         let mut c = Schedule::new(60);

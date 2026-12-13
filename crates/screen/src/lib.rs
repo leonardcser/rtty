@@ -22,7 +22,20 @@ impl History {
 }
 
 #[derive(Default)]
-struct Responses(Vec<u8>);
+enum Redraw {
+    #[default]
+    Idle,
+    Ready,
+    // When a new redraw overtakes an unsent one, keep the last complete
+    // screen. The parser can then continue processing the same PTY read.
+    Open(Option<Box<Screen>>),
+}
+
+#[derive(Default)]
+struct Responses {
+    bytes: Vec<u8>,
+    redraw: Redraw,
+}
 impl vt100::Callbacks for Responses {
     fn unhandled_csi(
         &mut self,
@@ -32,16 +45,34 @@ impl vt100::Callbacks for Responses {
         params: &[&[u16]],
         c: char,
     ) {
+        if a == Some(b'?') && params.iter().any(|p| *p == [2026]) {
+            let open = matches!(self.redraw, Redraw::Open(_));
+            match (b, c) {
+                (None, 'h') if !open => {
+                    let ready = matches!(self.redraw, Redraw::Ready);
+                    self.redraw = Redraw::Open(ready.then(|| Box::new(screen.clone())));
+                }
+                (None, 'l') if open => self.redraw = Redraw::Ready,
+                // TUIs may query the mode before using synchronized output.
+                (Some(b'$'), 'p') => self.bytes.extend_from_slice(if open {
+                    b"\x1b[?2026;1$y"
+                } else {
+                    b"\x1b[?2026;2$y"
+                }),
+                _ => {}
+            }
+        }
         if a.is_some() || b.is_some() {
             return;
         }
         match (c, params) {
             ('n', [[6]]) => {
                 let (y, x) = screen.cursor_position();
-                self.0.extend(format!("\x1b[{};{}R", y + 1, x + 1).bytes());
+                self.bytes
+                    .extend(format!("\x1b[{};{}R", y + 1, x + 1).bytes());
             }
-            ('n', [[5]]) => self.0.extend_from_slice(b"\x1b[0n"),
-            ('c', [] | [[0]]) => self.0.extend_from_slice(b"\x1b[?1;2c"),
+            ('n', [[5]]) => self.bytes.extend_from_slice(b"\x1b[0n"),
+            ('c', [] | [[0]]) => self.bytes.extend_from_slice(b"\x1b[?1;2c"),
             _ => {}
         }
     }
@@ -67,9 +98,15 @@ impl Terminal {
     }
     pub fn process(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.parser.process(bytes);
-        std::mem::take(&mut self.parser.callbacks_mut().0)
+        std::mem::take(&mut self.parser.callbacks_mut().bytes)
+    }
+    pub fn holding_redraw(&self) -> bool {
+        matches!(self.parser.callbacks().redraw, Redraw::Open(None))
     }
     pub fn resize(&mut self, size: Size) {
+        if let Redraw::Open(saved) = &mut self.parser.callbacks_mut().redraw {
+            *saved = None;
+        }
         self.parser.set_size(size.rows, size.cols);
         self.size = size;
         self.history = History::default();
@@ -80,13 +117,20 @@ impl Terminal {
         }
     }
     pub fn frame(&mut self, force_full: bool) -> Result<Frame> {
-        let screen = self.parser.screen();
+        let (live, state) = self.parser.screen_and_callbacks_mut();
+        let screen = match &mut state.redraw {
+            Redraw::Open(saved) => saved.take().map_or_else(|| live.clone(), |s| *s),
+            _ => {
+                state.redraw = Redraw::Idle;
+                live.clone()
+            }
+        };
         let (base, text) = match self.history.get(self.ack) {
             Some(previous) if !force_full => (self.ack, screen.state_diff(previous)),
             _ => (0, screen.state_formatted()),
         };
         self.id += 1;
-        self.history.push(self.id, screen.clone());
+        self.history.push(self.id, screen);
         Frame::new(self.id, base, self.size, text)
     }
 }

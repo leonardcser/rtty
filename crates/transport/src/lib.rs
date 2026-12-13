@@ -79,10 +79,13 @@ impl Listener {
             framing::write(&mut send, &proof).await?;
             let events = framing::incoming(recv, MAX_CONTROL);
             let server = Server {
-                _endpoint: self.endpoint,
-                conn,
-                events,
-                send,
+                events: Events(events),
+                output: Output {
+                    _endpoint: self.endpoint,
+                    conn,
+                    send,
+                    next_window_check: std::time::Instant::now(),
+                },
             };
             Ok((server, hello.options))
         })
@@ -92,9 +95,7 @@ impl Listener {
 }
 
 pub fn write_ticket(ticket: &Ticket, mut out: impl std::io::Write) -> Result<()> {
-    let data = encode(ticket)?;
-    out.write_all(&(data.len() as u32).to_be_bytes())?;
-    out.write_all(&data)?;
+    out.write_all(&rtty_protocol::encode_framed(ticket)?)?;
     out.flush()?;
     Ok(())
 }
@@ -208,12 +209,26 @@ impl Drop for Client {
 }
 
 pub struct Server {
-    _endpoint: Endpoint,
-    conn: Connection,
-    events: mpsc::Receiver<Result<Event>>,
-    send: SendStream,
+    pub events: Events,
+    pub output: Output,
 }
 
+pub struct Events(mpsc::Receiver<Result<Event>>);
+
+impl Events {
+    pub async fn recv(&mut self) -> Result<Event> {
+        self.0.recv().await.context("input closed")?
+    }
+}
+
+pub struct Output {
+    _endpoint: Endpoint,
+    conn: Connection,
+    send: SendStream,
+    next_window_check: std::time::Instant,
+}
+
+#[derive(Clone)]
 struct Reliable {
     frame: Frame,
     exit: Option<u32>,
@@ -221,16 +236,25 @@ struct Reliable {
 
 pub struct Session {
     conn: Connection,
-    events: mpsc::Receiver<Result<Event>>,
-    latest: watch::Sender<Option<Arc<Reliable>>>,
+    pub events: Events,
+    latest: watch::Sender<Option<Reliable>>,
 }
 
-impl Server {
-    pub async fn event(&mut self) -> Result<Event> {
-        self.events.recv().await.context("input closed")?
+impl Output {
+    async fn send(&mut self, reply: Reply) -> Result<()> {
+        // One congestion window plus two PTY reads keeps the link busy
+        // without queuing a fixed megabyte of stale output on slow paths.
+        let now = std::time::Instant::now();
+        if now >= self.next_window_check {
+            let window = self.conn.stats().path.cwnd;
+            self.conn
+                .set_send_window((window + 32 * 1024).clamp(64 * 1024, 1024 * 1024));
+            self.next_window_check = now + Duration::from_millis(25);
+        }
+        framing::write(&mut self.send, &reply).await
     }
-    pub async fn output(&mut self, bytes: Vec<u8>) -> Result<()> {
-        framing::write(&mut self.send, &Reply::Output(bytes)).await
+    pub async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
+        self.send(Reply::Output(bytes)).await
     }
     pub async fn finish(mut self, code: u32) -> Result<()> {
         framing::write(&mut self.send, &Reply::Exit(code)).await?;
@@ -238,27 +262,26 @@ impl Server {
         let _ = timeout(Duration::from_secs(2), self.send.stopped()).await;
         Ok(())
     }
-    /// Reliable output has a single replaceable pending slot, independent of
-    /// input processing. A final snapshot and exit status travel together.
+}
+
+impl Server {
+    /// Screen updates have one replaceable pending slot. The last snapshot
+    /// must be delivered before the exit status.
     pub fn start(self) -> (Session, impl Future<Output = Result<()>>) {
-        let (latest, mut rx) = watch::channel(None::<Arc<Reliable>>);
+        let (latest, mut rx) = watch::channel(None::<Reliable>);
         let session = Session {
-            conn: self.conn,
+            conn: self.output.conn.clone(),
             events: self.events,
             latest,
         };
         let writer = async move {
-            let _endpoint = self._endpoint;
-            let mut send = self.send;
+            let mut output = self.output;
             loop {
                 rx.changed().await?;
                 let current = rx.borrow_and_update().clone().context("missing frame")?;
-                framing::write(&mut send, &Reply::Frame(current.frame.clone())).await?;
+                output.send(Reply::Frame(current.frame)).await?;
                 if let Some(code) = current.exit {
-                    framing::write(&mut send, &Reply::Exit(code)).await?;
-                    send.finish()?;
-                    let _ = timeout(Duration::from_secs(2), send.stopped()).await;
-                    return Ok(());
+                    return output.finish(code).await;
                 }
             }
         };
@@ -267,9 +290,6 @@ impl Server {
 }
 
 impl Session {
-    pub async fn event(&mut self) -> Result<Event> {
-        self.events.recv().await.context("input closed")?
-    }
     pub fn retry_delay(&self) -> Duration {
         (self.conn.rtt() * 2).clamp(Duration::from_millis(80), Duration::from_secs(1))
     }
@@ -282,8 +302,7 @@ impl Session {
                 return Ok(true);
             }
         }
-        self.latest
-            .send_replace(Some(Arc::new(Reliable { frame, exit })));
+        self.latest.send_replace(Some(Reliable { frame, exit }));
         Ok(false)
     }
 }

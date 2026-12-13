@@ -17,6 +17,40 @@ async fn listener() -> (Listener, Ticket) {
 }
 
 #[tokio::test]
+async fn full_color_burst_larger_than_the_send_window_arrives_intact() {
+    let (server, ticket) = listener().await;
+    let mut opts = options();
+    opts.mode = Mode::Native {
+        term: "xterm".into(),
+        colorterm: "truecolor".into(),
+    };
+    let (client, accepted) = tokio::join!(Client::connect(ticket, opts), server.accept());
+    let mut client = client.unwrap();
+    let (mut server, _) = accepted.unwrap();
+    let bytes = b"\x1b[38;2;127;1;255mA".repeat(6000);
+    let send = async {
+        for _ in 0..12 {
+            server.output.write(bytes.clone()).await.unwrap();
+        }
+        server.output.finish(0).await.unwrap();
+    };
+    let receive = async {
+        for _ in 0..12 {
+            let Reply::Output(chunk) = client.recv().await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(chunk, bytes);
+        }
+        assert!(matches!(client.recv().await.unwrap(), Reply::Exit(0)));
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(send, receive)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn hybrid_session_authenticates_and_delivers_input() {
     let (server, ticket) = listener().await;
     let size = Size::new(80, 24).unwrap();
@@ -29,7 +63,7 @@ async fn hybrid_session_authenticates_and_delivers_input() {
     let task = tokio::spawn(writer);
     client.send(Event::Input(vec![0, 1, 255])).await.unwrap();
     assert_eq!(
-        session.event().await.unwrap(),
+        session.events.recv().await.unwrap(),
         Event::Input(vec![0, 1, 255])
     );
     assert!(

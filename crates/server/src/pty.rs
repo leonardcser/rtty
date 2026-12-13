@@ -20,11 +20,12 @@ pub struct Pty {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     input: mpsc::Sender<Vec<u8>>,
-    pub output: mpsc::Receiver<std::io::Result<Vec<u8>>>,
 }
 
+pub type Output = mpsc::Receiver<std::io::Result<Vec<u8>>>;
+
 impl Pty {
-    pub fn open(options: &Options, mut cmd: CommandBuilder) -> Result<Self> {
+    pub fn open(options: &Options, mut cmd: CommandBuilder) -> Result<(Self, Output)> {
         let pair = native_pty_system().openpty(geometry(options.size))?;
         let (term, color) = match &options.mode {
             Mode::Native { term, colorterm } => (term.as_str(), colorterm.as_str()),
@@ -71,12 +72,14 @@ impl Pty {
                 }
             }
         });
-        Ok(Self {
-            master: pair.master,
-            child,
-            input,
+        Ok((
+            Self {
+                master: pair.master,
+                child,
+                input,
+            },
             output,
-        })
+        ))
     }
     pub async fn write(&self, data: Vec<u8>) -> Result<()> {
         self.input

@@ -96,11 +96,11 @@ mod tests {
             resume.send(()).unwrap();
             client.send(Event::Input(b"second".to_vec())).await.unwrap();
             assert_eq!(
-                server.event().await.unwrap(),
+                server.events.recv().await.unwrap(),
                 Event::Input(b"first".to_vec())
             );
             assert_eq!(
-                server.event().await.unwrap(),
+                server.events.recv().await.unwrap(),
                 Event::Input(b"second".to_vec())
             );
         })
@@ -126,15 +126,15 @@ mod tests {
         let (client, session) = tokio::join!(Client::connect(ticket, options), listener.accept());
         let mut client = client.unwrap();
         let (mut server, _) = session.unwrap();
-        let initial = server.conn.remote_address();
+        let initial = server.output.conn.remote_address();
         timeout(Duration::from_secs(5), async {
             client.send(Event::Input(vec![1])).await.unwrap();
-            assert_eq!(server.event().await.unwrap(), Event::Input(vec![1]));
+            assert_eq!(server.events.recv().await.unwrap(), Event::Input(vec![1]));
             rebind(&client._endpoint, "127.0.0.1:0".parse().unwrap()).unwrap();
             client.send(Event::Input(vec![2])).await.unwrap();
-            assert_eq!(server.event().await.unwrap(), Event::Input(vec![2]));
-            assert_ne!(server.conn.remote_address(), initial);
-            server.output(b"ok".to_vec()).await.unwrap();
+            assert_eq!(server.events.recv().await.unwrap(), Event::Input(vec![2]));
+            assert_ne!(server.output.conn.remote_address(), initial);
+            server.output.write(b"ok".to_vec()).await.unwrap();
             assert!(matches!(client.recv().await.unwrap(),Reply::Output(bytes) if bytes==b"ok"));
         })
         .await

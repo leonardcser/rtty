@@ -1,3 +1,4 @@
+mod link;
 mod measure;
 mod workload;
 use anyhow::{Context, Result, ensure};
@@ -25,6 +26,9 @@ struct Plan {
     /// Frames per animation scenario
     #[arg(long,default_value_t=180,value_parser=clap::value_parser!(u32).range(2..=99999))]
     frames: u32,
+    /// Change RGB foreground and background on every ASCII cell in dense and loaded tests
+    #[arg(long)]
+    per_cell: bool,
     /// Workload rate and RTTY screen cap
     #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u32).range(1..=120))]
     fps: u32,
@@ -48,6 +52,8 @@ struct Cli {
     #[arg(long, default_value_t=1, value_parser=clap::value_parser!(u32).range(1..=100))]
     rounds: u32,
     #[command(flatten)]
+    link: link::Link,
+    #[command(flatten)]
     plan: Plan,
 }
 
@@ -57,10 +63,12 @@ const PROBE: &str = r#"printf "\033[HK0000000000K"; read -r reply"#;
 
 fn command(
     target: Target,
-    host: Option<&str>,
-    plan: &Plan,
-    startup: bool,
+    args: &Cli,
+    relay: Option<std::net::SocketAddr>,
 ) -> Result<CommandBuilder> {
+    let host = args.host.as_deref();
+    let plan = &args.plan;
+    let startup = args.startup.is_some();
     let exe = env::current_exe()?;
     let worker = if startup {
         PathBuf::from("sh")
@@ -76,6 +84,14 @@ fn command(
         }
         Target::Native | Target::Screen => {
             let mut cmd = CommandBuilder::new(exe.with_file_name("rtty"));
+            if let Some(addr) = relay {
+                cmd.args([
+                    "--port",
+                    &addr.port().to_string(),
+                    "--address",
+                    &addr.ip().to_string(),
+                ]);
+            }
             if matches!(target, Target::Screen) {
                 cmd.args(["--mode", "screen", "--fps", &plan.fps.to_string()]);
             }
@@ -121,6 +137,9 @@ fn command(
         }
         return Ok(cmd);
     }
+    if plan.per_cell {
+        cmd.arg("--per-cell");
+    }
     cmd.args([
         "--worker",
         "--samples",
@@ -136,31 +155,28 @@ fn command(
 fn motion(label: &str, motion: &measure::Motion, frames: u32) -> String {
     let value = |n: Option<f64>| n.map_or_else(|| "n/a".to_owned(), |n| format!("{n:.2}"));
     format!(
-        "{label} {} fps, {}/{} seen, gap p95/max {}/{} ms",
-        value(motion.fps),
+        "{label} {:.2} fps, {}/{} seen, {} short gaps, gap p95/max {}/{} ms, late p95/finish {:.2}/{:.2} ms",
+        motion.fps,
         motion.seen,
         frames,
+        motion.catch_up,
         value(motion.gap_p95),
-        value(motion.gap_max)
+        value(motion.gap_max),
+        motion.late_p95,
+        motion.finish_ms
     )
 }
 
 fn run(target: Target, args: &Cli) -> Result<String> {
-    let cmd = || {
-        command(
-            target,
-            args.host.as_deref(),
-            &args.plan,
-            args.startup.is_some(),
-        )
-    };
     if let Some(n) = args.startup {
-        let (first, p50, p95) = measure::startup(n, cmd)?;
+        let (first, p50, p95) = measure::startup(n, || command(target, args, None))?;
         return Ok(format!(
             "first {first:.2} ms, repeat p50/p95 {p50:.2}/{p95:.2} ms"
         ));
     }
-    let s = measure::run(cmd()?, &args.plan)?;
+    let s = args
+        .link
+        .run(|relay| measure::run(command(target, args, relay)?, &args.plan))?;
     Ok(format!(
         "key p50/p95/p99 {:.2}/{:.2}/{:.2} ms, loaded p50/p95 {:.2}/{:.2} ms, {:.1} PTY KiB\n         {}\n         {}",
         s.p50,
@@ -182,17 +198,31 @@ fn main() -> Result<()> {
     if args.targets.is_empty() {
         args.targets = if args.host.is_some() {
             vec![Target::Native, Target::Screen, Target::Ssh, Target::Mosh]
+        } else if args.link.rtt_ms.is_some() {
+            vec![Target::Native, Target::Screen]
         } else {
             vec![Target::Direct, Target::Native, Target::Screen]
         };
     }
+    ensure!(
+        args.link.rtt_ms.is_none()
+            || args
+                .targets
+                .iter()
+                .all(|t| matches!(t, Target::Native | Target::Screen)),
+        "link emulation requires local native or screen mode"
+    );
     if let Some(n) = args.startup {
         println!("Startup: {n} launches per target per round");
     } else {
         let p = &args.plan;
         println!(
-            "{} keys ({} ms unloaded gap), {} frames at {} Hz",
-            p.samples, p.gap_ms, p.frames, p.fps
+            "{} keys ({} ms unloaded gap), {} frames at {} Hz, RGB per {}",
+            p.samples,
+            p.gap_ms,
+            p.frames,
+            p.fps,
+            if p.per_cell { "cell" } else { "row" }
         );
     }
     let mut failed = false;
