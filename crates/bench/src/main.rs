@@ -29,6 +29,9 @@ struct Plan {
     /// Change RGB foreground and background on every ASCII cell in dense and loaded tests
     #[arg(long)]
     per_cell: bool,
+    /// Switch from full redraws to marker-only updates halfway through the dense clip
+    #[arg(long)]
+    burst: bool,
     /// Workload rate and RTTY screen cap
     #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u32).range(1..=120))]
     fps: u32,
@@ -140,6 +143,9 @@ fn command(
     if plan.per_cell {
         cmd.arg("--per-cell");
     }
+    if plan.burst {
+        cmd.arg("--burst");
+    }
     cmd.args([
         "--worker",
         "--samples",
@@ -155,15 +161,23 @@ fn command(
 fn motion(label: &str, motion: &measure::Motion, frames: u32) -> String {
     let value = |n: Option<f64>| n.map_or_else(|| "n/a".to_owned(), |n| format!("{n:.2}"));
     format!(
-        "{label} {:.2} fps, {}/{} seen, {} short gaps, gap p95/max {}/{} ms, late p95/finish {:.2}/{:.2} ms",
+        "{label} {:.2} fps, {}/{} seen, {} short gaps, {} stalls, gap p95/max {}/{} ms, late p95/finish {:.2}/{:.2} ms",
         motion.fps,
         motion.seen,
         frames,
         motion.catch_up,
+        motion.stalls,
         value(motion.gap_p95),
         value(motion.gap_max),
         motion.late_p95,
         motion.finish_ms
+    )
+}
+
+fn latency(label: &str, keys: &measure::Latency) -> String {
+    format!(
+        "{label} p50/p95/p99/max {:.2}/{:.2}/{:.2}/{:.2} ms, {} >100 ms",
+        keys.p50, keys.p95, keys.p99, keys.max, keys.over_100ms
     )
 }
 
@@ -177,16 +191,23 @@ fn run(target: Target, args: &Cli) -> Result<String> {
     let s = args
         .link
         .run(|relay| measure::run(command(target, args, relay)?, &args.plan))?;
+    let mut dense = motion(
+        if args.plan.burst { "burst " } else { "dense " },
+        &s.dense,
+        args.plan.frames,
+    );
+    if args.plan.burst {
+        dense.push_str(&s.dense.recovery_ms.map_or_else(
+            || ", not caught up".into(),
+            |ms| format!(", caught up after {ms:.2} ms"),
+        ));
+    }
     Ok(format!(
-        "key p50/p95/p99 {:.2}/{:.2}/{:.2} ms, loaded p50/p95 {:.2}/{:.2} ms, {:.1} PTY KiB\n         {}\n         {}",
-        s.p50,
-        s.p95,
-        s.p99,
-        s.loaded_p50,
-        s.loaded_p95,
+        "{}, {:.1} PTY KiB\n         {}\n         {}\n         {dense}",
+        latency("key   ", &s.key),
         s.kib,
+        latency("loaded", &s.loaded),
         motion("sparse", &s.sparse, args.plan.frames),
-        motion("dense ", &s.dense, args.plan.frames)
     ))
 }
 
@@ -217,12 +238,13 @@ fn main() -> Result<()> {
     } else {
         let p = &args.plan;
         println!(
-            "{} keys ({} ms unloaded gap), {} frames at {} Hz, RGB per {}",
+            "{} keys ({} ms unloaded gap), {} frames at {} Hz, RGB per {}{}",
             p.samples,
             p.gap_ms,
             p.frames,
             p.fps,
-            if p.per_cell { "cell" } else { "row" }
+            if p.per_cell { "cell" } else { "row" },
+            if p.burst { ", half-clip burst" } else { "" }
         );
     }
     let mut failed = false;

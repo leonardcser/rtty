@@ -28,10 +28,10 @@ fn animate(out: &mut impl Write, plan: &Plan, phase: char) -> Result<()> {
         let due = start + Duration::from_secs_f64(f64::from(i) / f64::from(plan.fps));
         thread::sleep(due.saturating_duration_since(Instant::now()));
         bytes.clear();
-        if phase == 'D' {
-            dense(&mut bytes, i, plan.per_cell)?;
-        } else {
+        if phase == 'S' {
             write!(bytes, "\x1b[3;1H\x1b[2K\x1b[3;{}H*", 1 + i % 95)?;
+        } else if !plan.burst || i <= plan.frames / 2 {
+            dense(&mut bytes, i, plan.per_cell)?;
         }
         marker(&mut bytes, phase, i)?;
         out.write_all(&bytes)?;
