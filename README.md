@@ -115,6 +115,9 @@ shell startup still matter. `--require-pq` always starts a fresh SSH connection.
 | **native** (default)      | Full fidelity       | Every byte is delivered in order. Packet loss can briefly stall output.                                   |
 | **screen** (experimental) | Lossy or slow links | The server tracks the screen and sends only changes. It can skip stale frames. No graphics or scrollback. |
 
+Native mode uses lossless LZ4 when both ends support it and it saves bytes.
+It never waits to fill a block. PTY reads under 1 KiB go straight through.
+
 For the smoothest redraws, use a terminal that supports synchronized output (DEC
 mode 2026).
 

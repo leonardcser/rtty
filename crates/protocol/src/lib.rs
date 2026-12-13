@@ -109,6 +109,48 @@ pub enum Reply {
     Output(#[serde(with = "serde_bytes")] Vec<u8>),
     Frame(Frame),
     Exit(u32),
+    Compressed {
+        raw_len: u32,
+        #[serde(with = "serde_bytes")]
+        payload: Vec<u8>,
+    },
+}
+
+// Each block is one PTY read. Never wait for more output or retain a dictionary.
+pub const MAX_BLOCK: usize = 16 * 1024;
+
+impl Reply {
+    pub fn output(bytes: Vec<u8>, compress: bool) -> Self {
+        if compress && (1024..=MAX_BLOCK).contains(&bytes.len()) {
+            let payload = lz4_flex::compress(&bytes);
+            if payload.len() + 4 < bytes.len() {
+                return Self::Compressed {
+                    raw_len: bytes.len() as u32,
+                    payload,
+                };
+            }
+        }
+        Self::Output(bytes)
+    }
+
+    pub fn into_output(self) -> Result<Vec<u8>> {
+        match self {
+            Self::Output(bytes) => Ok(bytes),
+            Self::Compressed { raw_len, payload } => decompress(payload, raw_len, MAX_BLOCK),
+            _ => anyhow::bail!("expected native output"),
+        }
+    }
+}
+
+fn decompress(payload: Vec<u8>, raw_len: u32, limit: usize) -> Result<Vec<u8>> {
+    let len = raw_len as usize;
+    ensure!(
+        payload.len() < len && len <= limit,
+        "invalid compressed size"
+    );
+    let bytes = lz4_flex::decompress(&payload, len)?;
+    ensure!(bytes.len() == len, "incomplete compressed block");
+    Ok(bytes)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,19 +186,11 @@ impl Frame {
     }
 
     pub fn unpack(self) -> Result<Vec<u8>> {
-        ensure!(
-            self.raw_len as usize <= MAX_TEXT && self.payload.len() <= MAX_TEXT,
-            "oversize screen"
-        );
         if self.raw_len == 0 {
+            ensure!(self.payload.len() <= MAX_TEXT, "oversize screen");
             return Ok(self.payload);
         }
-        let bytes = lz4_flex::decompress(&self.payload, self.raw_len as usize)?;
-        ensure!(
-            bytes.len() == self.raw_len as usize,
-            "incomplete compressed screen"
-        );
-        Ok(bytes)
+        decompress(self.payload, self.raw_len, MAX_TEXT)
     }
 }
 

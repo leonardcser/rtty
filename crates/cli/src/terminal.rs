@@ -105,8 +105,9 @@ pub async fn interact(mut client: Client, mode: Display, stats: bool) -> Result<
             }
             message=client.recv()=>match message? {
                 Reply::Exit(code)=>break code,
-                Reply::Output(data)=>{
+                reply @ (Reply::Output(_) | Reply::Compressed { .. })=>{
                     ensure!(matches!(mode,Display::Native),"unexpected native bytes");
+                    let data = reply.into_output()?;
                     output(&data)?;
                     bytes+=data.len();
                 }

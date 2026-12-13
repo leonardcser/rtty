@@ -11,7 +11,17 @@ use rustls::{
 use std::sync::Arc;
 
 pub const NAME: &str = "rtty.invalid";
-const ALPN: &[u8] = b"rtty/1";
+const LZ4: &[u8] = b"rtty/1-lz4";
+
+fn protocols() -> Vec<Vec<u8>> {
+    vec![LZ4.to_vec(), b"rtty/1".to_vec()]
+}
+
+pub fn native_lz4(conn: &Connection) -> bool {
+    conn.handshake_data()
+        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .is_some_and(|data| data.protocol.as_deref() == Some(LZ4))
+}
 
 pub fn provider(require_pq: bool) -> Arc<CryptoProvider> {
     let mut provider = aws_lc_rs::default_provider();
@@ -30,7 +40,7 @@ pub fn server_config(crypto: Arc<CryptoProvider>) -> Result<(quinn::ServerConfig
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(vec![cert.clone()], key.into())?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = protocols();
     let config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     Ok((config, cert.to_vec()))
 }
@@ -42,7 +52,7 @@ pub fn client_config(cert: Vec<u8>, crypto: Arc<CryptoProvider>) -> Result<quinn
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = protocols();
     Ok(quinn::ClientConfig::new(Arc::new(
         QuicClientConfig::try_from(tls)?,
     )))

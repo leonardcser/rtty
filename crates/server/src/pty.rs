@@ -47,7 +47,7 @@ impl Pty {
         // have bounded queues, so long pastes and slow links exert backpressure.
         let (out, output) = mpsc::channel(8);
         thread::spawn(move || {
-            let mut buf = [0; 16384];
+            let mut buf = [0; rtty_protocol::MAX_BLOCK];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,

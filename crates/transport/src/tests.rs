@@ -38,18 +38,20 @@ async fn full_color_burst_larger_than_the_send_window_arrives_intact() {
     let mut client = client.unwrap();
     let (mut server, _) = accepted.unwrap();
     let bytes = b"\x1b[38;2;127;1;255mA".repeat(6000);
+    let color = b"\x1b[38;2;127;1;255mA".repeat(500);
     let send = async {
+        server.output.write(color.clone()).await.unwrap();
         for _ in 0..12 {
             server.output.write(bytes.clone()).await.unwrap();
         }
         server.output.finish(0).await.unwrap();
     };
     let receive = async {
+        let reply = client.recv().await.unwrap();
+        assert!(matches!(reply, Reply::Compressed { .. }));
+        assert_eq!(reply.into_output().unwrap(), color);
         for _ in 0..12 {
-            let Reply::Output(chunk) = client.recv().await.unwrap() else {
-                panic!()
-            };
-            assert_eq!(chunk, bytes);
+            assert_eq!(client.recv().await.unwrap().into_output().unwrap(), bytes);
         }
         assert!(matches!(client.recv().await.unwrap(), Reply::Exit(0)));
     };

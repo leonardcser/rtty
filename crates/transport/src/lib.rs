@@ -95,6 +95,7 @@ impl Listener {
                 events: Events(events),
                 output: Output {
                     _endpoint: self.endpoint,
+                    compress: security::native_lz4(&conn),
                     conn,
                     send,
                     next_window_check: std::time::Instant::now(),
@@ -238,6 +239,7 @@ pub struct Output {
     _endpoint: Endpoint,
     conn: Connection,
     send: SendStream,
+    compress: bool,
     next_window_check: std::time::Instant,
 }
 
@@ -267,7 +269,7 @@ impl Output {
         framing::write(&mut self.send, &reply).await
     }
     pub async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
-        self.send(Reply::Output(bytes)).await
+        self.send(Reply::output(bytes, self.compress)).await
     }
     pub async fn finish(mut self, code: u32) -> Result<()> {
         framing::write(&mut self.send, &Reply::Exit(code)).await?;

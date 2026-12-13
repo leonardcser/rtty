@@ -29,9 +29,8 @@ async fn collect(client: &mut Client) -> (Vec<u8>, u32) {
     let mut data = vec![];
     loop {
         match client.recv().await.unwrap() {
-            Reply::Output(bytes) => data.extend(bytes),
             Reply::Exit(code) => return (data, code),
-            _ => panic!("native mode must not emit frames"),
+            reply => data.extend(reply.into_output().unwrap()),
         }
     }
 }
@@ -49,7 +48,8 @@ async fn native_preserves_rgb_dim_italics_osc8_and_kitty_apc() {
 async fn native_disconnect_does_not_require_draining_output() {
     let (mut client, server) = session(native_mode(), "exec yes").await;
     let disconnect = async {
-        assert!(matches!(client.recv().await.unwrap(), Reply::Output(_)));
+        let first = client.recv().await.unwrap();
+        assert!(!first.into_output().unwrap().is_empty());
         // Leave the receive queue unread while the child writes indefinitely.
         tokio::time::sleep(Duration::from_millis(200)).await;
         client.send(Event::Disconnect).await.unwrap();

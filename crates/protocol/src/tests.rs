@@ -19,6 +19,35 @@ fn native_output_preserves_postcard_wire_format() {
 }
 
 #[test]
+fn native_compression_is_optional_bounded_and_binary_safe() {
+    let bytes: Vec<u8> = (0..=255).cycle().take(MAX_BLOCK).collect();
+    assert!(matches!(
+        Reply::output(bytes.clone(), false),
+        Reply::Output(_)
+    ));
+    assert!(matches!(
+        Reply::output(vec![0; 512], true),
+        Reply::Output(_)
+    ));
+    // Unique four-byte sequences give LZ4 nothing to match.
+    let literal: Vec<u8> = (0..1024u16).flat_map(u16::to_le_bytes).collect();
+    assert!(matches!(Reply::output(literal, true), Reply::Output(_)));
+    let encoded = encode(&Reply::output(bytes.clone(), true)).unwrap();
+    assert!(encoded.len() < bytes.len() / 2);
+    assert_eq!(
+        decode::<Reply>(&encoded).unwrap().into_output().unwrap(),
+        bytes
+    );
+    for raw_len in [0, 100, u32::MAX] {
+        let reply = Reply::Compressed {
+            raw_len,
+            payload: lz4_flex::compress(&[0; 99]),
+        };
+        assert!(reply.into_output().is_err());
+    }
+}
+
+#[test]
 fn decoding_requires_exactly_one_message() {
     let mut buf = encode(&Event::Ack(177)).unwrap();
     for n in 0..buf.len() {
