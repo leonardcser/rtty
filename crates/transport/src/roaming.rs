@@ -130,7 +130,7 @@ mod tests {
         timeout(Duration::from_secs(5), async {
             client.send(Event::Input(vec![1])).await.unwrap();
             assert_eq!(server.events.recv().await.unwrap(), Event::Input(vec![1]));
-            rebind(&client._endpoint, "127.0.0.1:0".parse().unwrap()).unwrap();
+            rebind(&client.input._endpoint, "127.0.0.1:0".parse().unwrap()).unwrap();
             client.send(Event::Input(vec![2])).await.unwrap();
             assert_eq!(server.events.recv().await.unwrap(), Event::Input(vec![2]));
             assert_ne!(server.output.conn.remote_address(), initial);

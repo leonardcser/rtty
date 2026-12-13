@@ -18,9 +18,13 @@ fn geometry(size: Size) -> PtySize {
 
 pub struct Pty {
     master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
     input: mpsc::Sender<Vec<u8>>,
+    // Release the master and close both I/O queues before reaping the child.
+    // On macOS a slave with pending output can block in close until then.
+    child: Shell,
 }
+
+struct Shell(Box<dyn Child + Send + Sync>);
 
 pub type Output = mpsc::Receiver<std::io::Result<Vec<u8>>>;
 
@@ -75,8 +79,8 @@ impl Pty {
         Ok((
             Self {
                 master: pair.master,
-                child,
                 input,
+                child: Shell(child),
             },
             output,
         ))
@@ -92,15 +96,15 @@ impl Pty {
         self.master.resize(geometry(size))
     }
     pub fn exit_code(&mut self) -> Result<u32> {
-        Ok(self.child.wait()?.exit_code())
+        Ok(self.child.0.wait()?.exit_code())
     }
 }
 
-impl Drop for Pty {
+impl Drop for Shell {
     fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if let Ok(None) = self.0.try_wait() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
     }
 }

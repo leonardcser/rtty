@@ -121,10 +121,14 @@ pub async fn read_ticket(input: &mut (impl AsyncRead + Unpin)) -> Result<Ticket>
 }
 
 pub struct Client {
+    input: ClientInput,
+    replies: mpsc::Receiver<Result<Reply>>,
+}
+
+pub struct ClientInput {
     _endpoint: Endpoint,
     conn: Connection,
     send: SendStream,
-    replies: mpsc::Receiver<Result<Reply>>,
 }
 
 /// Only an initial network timeout is safe to retry over another transport.
@@ -192,9 +196,11 @@ impl Client {
                 bind.parse()?,
             ));
             Ok(Self {
-                _endpoint: endpoint,
-                conn,
-                send,
+                input: ClientInput {
+                    _endpoint: endpoint,
+                    conn,
+                    send,
+                },
                 replies,
             })
         })
@@ -202,8 +208,14 @@ impl Client {
         .context("QUIC session authentication timed out")?
     }
 
+    /// Native sessions use only the reliable stream. The terminal writer can
+    /// consume its bounded queue directly, independently of keyboard input.
+    pub fn into_native(self) -> (ClientInput, mpsc::Receiver<Result<Reply>>) {
+        (self.input, self.replies)
+    }
+
     pub async fn send(&mut self, event: Event) -> Result<()> {
-        framing::write(&mut self.send, &event).await
+        self.input.send(event).await
     }
 
     pub async fn recv(&mut self) -> Result<Reply> {
@@ -211,12 +223,18 @@ impl Client {
             reply=self.replies.recv()=>reply.context("reply stream closed")?,
             // A closed connection may still have reliable output, including
             // Exit, buffered in the reader. Drain it before reporting EOF.
-            Ok(packet)=self.conn.read_datagram()=>Ok(Reply::Frame(decode(&packet)?)),
+            Ok(packet)=self.input.conn.read_datagram()=>Ok(Reply::Frame(decode(&packet)?)),
         }
     }
 }
 
-impl Drop for Client {
+impl ClientInput {
+    pub async fn send(&mut self, event: Event) -> Result<()> {
+        framing::write(&mut self.send, &event).await
+    }
+}
+
+impl Drop for ClientInput {
     fn drop(&mut self) {
         self.conn.close(0u8.into(), b"done");
     }

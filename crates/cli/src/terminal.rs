@@ -1,5 +1,5 @@
 use crate::Display;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use crossterm::terminal;
 use rtty_protocol::{Event, MAX_INPUT, Reply, Size};
 use rtty_screen::{Replica, Update};
@@ -79,59 +79,137 @@ fn keyboard() -> mpsc::Receiver<io::Result<Vec<u8>>> {
     rx
 }
 
-pub async fn interact(mut client: Client, mode: Display, stats: bool) -> Result<u32> {
+pub async fn interact(client: Client, mode: Display, stats: bool) -> Result<u32> {
     let mut resize = signal(SignalKind::window_change())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let guard = Raw::enter(mode)?;
     let mut keys = keyboard();
-    let mut replica = Replica::default();
-    let mut frames = 0u64;
-    let mut bytes = 0usize;
-    let mut stale = 0u64;
-    let mut resync = false;
-    let code = loop {
+    let mut next = async || -> Result<Event> {
         tokio::select! {
-            _=term.recv()=>break 143,
-            _=interrupt.recv()=>break 130,
-            _=resize.recv()=>client.send(Event::Resize(size()?)).await?,
-            data=keys.recv()=>{
-                let data=data.context("keyboard closed")??;
-                if data.is_empty() || data==[0x1d] {
-                    client.send(Event::Disconnect).await?;
-                    break 0;
-                }
-                client.send(Event::Input(data)).await?;
-            }
-            message=client.recv()=>match message? {
-                Reply::Exit(code)=>break code,
-                reply @ (Reply::Output(_) | Reply::Compressed { .. })=>{
-                    ensure!(matches!(mode,Display::Native),"unexpected native bytes");
-                    let data = reply.into_output()?;
-                    output(&data)?;
-                    bytes+=data.len();
-                }
-                Reply::Frame(frame)=>{
-                    ensure!(matches!(mode,Display::Screen),"unexpected screen update");
-                    let id=frame.id;
-                    match replica.apply(frame)? {
-                        Update::Render(text)=>{
-                            bytes += repaint(&text)?;
-                            frames+=1;
-                            resync=false;
-                            client.send(Event::Ack(id)).await?;
-                        }
-                        Update::Stale=>stale+=1,
-                        Update::NeedSnapshot if !resync=>{client.send(Event::Resync).await?;resync=true;}
-                        Update::NeedSnapshot=>{}
-                    }
+            _ = resize.recv() => Ok(Event::Resize(size()?)),
+            data = keys.recv() => {
+                let data = data.context("keyboard closed")??;
+                if data.is_empty() || data == [0x1d] {
+                    Ok(Event::Disconnect)
+                } else {
+                    Ok(Event::Input(data))
                 }
             }
         }
     };
+    let stop = async {
+        tokio::select! {
+            _ = term.recv() => 143,
+            _ = interrupt.recv() => 130,
+        }
+    };
+    let mut counters = Counters::default();
+    let code = match mode {
+        Display::Native => {
+            let (mut input, mut replies) = client.into_native();
+            let mut writer = tokio::task::spawn_blocking(move || {
+                let mut bytes = 0;
+                let result = write_native(&mut replies, &mut bytes);
+                (result, bytes)
+            });
+            let forward = async {
+                loop {
+                    let event = next().await?;
+                    let done = matches!(event, Event::Disconnect);
+                    input.send(event).await?;
+                    if done {
+                        return anyhow::Ok(0);
+                    }
+                }
+            };
+            let local = async {
+                tokio::select! { code = stop => Ok(code), result = forward => result }
+            };
+            let (code, bytes) = tokio::select! {
+                result = &mut writer => result?,
+                result = local => {
+                    // Closing QUIC wakes the reader. Join it before leaving raw mode.
+                    drop(input);
+                    (result, writer.await?.1)
+                }
+            };
+            counters.bytes = bytes;
+            code?
+        }
+        Display::Screen => tokio::select! {
+            code = stop => code,
+            result = screen(client, next, &mut counters) => result?,
+        },
+    };
     drop(guard);
     if stats {
-        eprintln!("rtty: {bytes} terminal bytes, {frames} screen updates, {stale} stale");
+        counters.print();
     }
     Ok(code)
+}
+
+#[derive(Default)]
+struct Counters {
+    bytes: usize,
+    frames: u64,
+    stale: u64,
+}
+
+impl Counters {
+    fn print(&self) {
+        eprintln!(
+            "rtty: {} terminal bytes, {} screen updates, {} stale",
+            self.bytes, self.frames, self.stale
+        );
+    }
+}
+
+fn write_native(replies: &mut mpsc::Receiver<Result<Reply>>, bytes: &mut usize) -> Result<u32> {
+    loop {
+        let reply = replies.blocking_recv().context("reply stream closed")??;
+        if let Reply::Exit(code) = reply {
+            return Ok(code);
+        }
+        let data = reply.into_output()?;
+        output(&data)?;
+        *bytes += data.len();
+    }
+}
+
+async fn screen(
+    mut client: Client,
+    mut next: impl AsyncFnMut() -> Result<Event>,
+    counters: &mut Counters,
+) -> Result<u32> {
+    let mut replica = Replica::default();
+    let mut resync = false;
+    loop {
+        let event = tokio::select! {
+            event = next() => event?,
+            message = client.recv() => match message? {
+                Reply::Exit(code) => return Ok(code),
+                Reply::Frame(frame) => {
+                    let id = frame.id;
+                    match replica.apply(frame)? {
+                        Update::Render(text) => {
+                            counters.bytes += repaint(&text)?;
+                            counters.frames += 1;
+                            resync = false;
+                            Event::Ack(id)
+                        }
+                        Update::Stale => { counters.stale += 1; continue; }
+                        Update::NeedSnapshot if !resync => { resync = true; Event::Resync }
+                        Update::NeedSnapshot => continue,
+                    }
+                }
+                _ => anyhow::bail!("unexpected native bytes"),
+            }
+        };
+        let done = matches!(event, Event::Disconnect);
+        client.send(event).await?;
+        if done {
+            return Ok(0);
+        }
+    }
 }

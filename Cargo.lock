@@ -903,6 +903,7 @@ dependencies = [
  "anyhow",
  "clap",
  "crossterm",
+ "portable-pty",
  "rtty-protocol",
  "rtty-screen",
  "rtty-server",

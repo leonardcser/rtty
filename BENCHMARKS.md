@@ -22,6 +22,17 @@ one round per target to rotate the order. Keep the same network and SSH
 connection-sharing settings for all targets. Report all runs, including
 failures.
 
+## Input with a blocked terminal
+
+```sh
+cargo test --locked --release -p rtty --test backpressure -- --nocapture
+```
+
+This local test stops reading a real PTY during a 1 MiB write. It measures
+when the command receives a key, not when the echo becomes visible. The test
+requires Bash with network redirection and uses only loopback. It checks that
+the key arrives before reading resumes, then verifies the output and exit code.
+
 ## What to look for
 
 - **Key / loaded:** time until the server replies, idle or during redraws. Check
