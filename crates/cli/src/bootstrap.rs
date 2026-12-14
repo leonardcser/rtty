@@ -85,6 +85,14 @@ fn fallback(args: &Args, err: &anyhow::Error) -> Option<Command> {
     Some(ssh(host, args.require_pq, true))
 }
 
+#[derive(Debug)]
+pub struct SshUnavailable;
+impl std::fmt::Display for SshUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SSH bootstrap unavailable")
+    }
+}
+
 pub async fn connect(args: &Args, options: Options) -> Result<(Client, Option<Child>)> {
     let start = std::time::Instant::now();
     let mut cmd = if let Some(host) = &args.host {
@@ -104,9 +112,19 @@ pub async fn connect(args: &Args, options: Options) -> Result<(Client, Option<Ch
         .spawn()?;
     let mut pipe = child.stdout.take().context("missing bootstrap pipe")?;
     Client::prepare_crypto()?;
-    let mut ticket = timeout(Duration::from_secs(90), read_ticket(&mut pipe))
-        .await?
-        .context("bootstrap failed: check SSH login, host key and remote rtty in PATH")?;
+    let mut ticket = match timeout(Duration::from_secs(90), read_ticket(&mut pipe)).await? {
+        Ok(ticket) => ticket,
+        Err(err) => {
+            if args.transport_status
+                && args.host.is_some()
+                && matches!(timeout(Duration::from_secs(2), child.wait()).await, Ok(Ok(status)) if status.code() == Some(255))
+            {
+                return Err(err.context(SshUnavailable));
+            }
+            return Err(err)
+                .context("bootstrap failed: check SSH login, host key and remote rtty in PATH");
+        }
+    };
     if let Some(ip) = args.address {
         ticket.address.set_ip(ip);
     }
@@ -122,7 +140,14 @@ pub async fn connect(args: &Args, options: Options) -> Result<(Client, Option<Ch
         Some(child)
     };
     let address = ticket.address;
-    let client = match Client::connect_with_policy(ticket, options, args.require_pq).await {
+    let connected = Client::connect_with_idle(
+        ticket,
+        options,
+        args.require_pq,
+        Duration::from_secs(args.idle_timeout),
+    )
+    .await;
+    let client = match connected {
         Ok(client) => client,
         Err(err) => {
             if let Some(cmd) = fallback(args, &err) {

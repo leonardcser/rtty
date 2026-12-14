@@ -17,14 +17,12 @@ use tokio::{
 
 const TIMEOUT: Duration = Duration::from_secs(12);
 
-fn settings() -> Arc<TransportConfig> {
+const DEFAULT_IDLE: Duration = Duration::from_secs(15 * 60);
+
+fn settings(idle: Duration) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     cfg.keep_alive_interval(Some(Duration::from_secs(2)))
-        .max_idle_timeout(Some(
-            Duration::from_secs(15 * 60)
-                .try_into()
-                .expect("valid QUIC timeout"),
-        ))
+        .max_idle_timeout(Some(idle.try_into().expect("valid QUIC timeout")))
         .max_concurrent_uni_streams(0u8.into())
         .max_concurrent_bidi_streams(1u8.into())
         .datagram_send_buffer_size(4096)
@@ -41,7 +39,7 @@ impl Listener {
     /// Port zero selects a free port in the standard Mosh UDP range.
     pub fn bind(mut address: SocketAddr) -> Result<Self> {
         let (mut config, certificate) = security::server_config(security::provider(false))?;
-        config.transport_config(settings());
+        config.transport_config(settings(DEFAULT_IDLE));
         let automatic = address.port() == 0;
         let mut ports = 60000..=61000;
         // Bind directly so concurrent sessions cannot claim the same free port.
@@ -90,7 +88,7 @@ impl Listener {
             hello.options.validate()?;
             let proof = security::proof(&conn, &self.ticket.token, b"server")?;
             framing::write(&mut send, &proof).await?;
-            let events = framing::incoming(recv, MAX_CONTROL);
+            let events = framing::incoming(recv, MAX_CONTROL, conn.clone());
             let server = Server {
                 events: Events(events),
                 output: Output {
@@ -142,6 +140,25 @@ impl std::fmt::Display for QuicTimeout {
 }
 impl std::error::Error for QuicTimeout {}
 
+#[derive(Debug)]
+pub struct SessionExpired;
+impl std::fmt::Display for SessionExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RTTY session timed out")
+    }
+}
+
+fn stream_error(conn: &Connection, error: anyhow::Error) -> anyhow::Error {
+    // The roaming monitor closes locally on expiry during suspend. On an
+    // intentional disconnect the caller discards the reader's final error.
+    match conn.close_reason() {
+        Some(quinn::ConnectionError::TimedOut | quinn::ConnectionError::LocallyClosed) => {
+            error.context(SessionExpired)
+        }
+        _ => error,
+    }
+}
+
 impl Client {
     /// Pay the provider's one-time RNG initialization cost while the server starts.
     pub fn prepare_crypto() -> Result<()> {
@@ -158,6 +175,19 @@ impl Client {
         options: Options,
         require_pq: bool,
     ) -> Result<Self> {
+        Self::connect_with_idle(ticket, options, require_pq, DEFAULT_IDLE).await
+    }
+
+    pub async fn connect_with_idle(
+        ticket: Ticket,
+        options: Options,
+        require_pq: bool,
+        idle: Duration,
+    ) -> Result<Self> {
+        ensure!(
+            !idle.is_zero() && idle <= DEFAULT_IDLE,
+            "invalid idle timeout"
+        );
         timeout(TIMEOUT, async {
             let bind = if ticket.address.is_ipv4() {
                 "0.0.0.0:0"
@@ -167,7 +197,7 @@ impl Client {
             let endpoint = Endpoint::client(bind.parse()?)?;
             let mut config =
                 security::client_config(ticket.certificate, security::provider(require_pq))?;
-            config.transport_config(settings());
+            config.transport_config(settings(idle));
             let connecting = endpoint.connect_with(config, ticket.address, security::NAME)?;
             let conn = timeout(Duration::from_secs(5), connecting)
                 .await
@@ -189,11 +219,12 @@ impl Client {
                 bool::from(reply.ct_eq(&expected)),
                 "server authentication failed"
             );
-            let replies = framing::incoming(recv, MAX_PACKET);
+            let replies = framing::incoming(recv, MAX_PACKET, conn.clone());
             tokio::spawn(roaming::monitor(
                 endpoint.clone(),
                 conn.clone(),
                 bind.parse()?,
+                idle,
             ));
             Ok(Self {
                 input: ClientInput {
@@ -230,13 +261,18 @@ impl Client {
 
 impl ClientInput {
     pub async fn send(&mut self, event: Event) -> Result<()> {
-        framing::write(&mut self.send, &event).await
+        framing::write(&mut self.send, &event)
+            .await
+            .map_err(|e| stream_error(&self.conn, e))
     }
 }
 
 impl Drop for ClientInput {
     fn drop(&mut self) {
-        self.conn.close(0u8.into(), b"done");
+        // Explicit close replaces Quinn's original failure with LocallyClosed.
+        if self.conn.close_reason().is_none() {
+            self.conn.close(0u8.into(), b"done");
+        }
     }
 }
 

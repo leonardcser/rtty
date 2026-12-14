@@ -25,11 +25,14 @@ pub async fn write(w: &mut quinn::SendStream, message: &impl Serialize) -> Resul
 pub fn incoming<T: DeserializeOwned + Send + 'static>(
     mut stream: quinn::RecvStream,
     max: usize,
+    conn: quinn::Connection,
 ) -> mpsc::Receiver<Result<T>> {
     let (tx, rx) = mpsc::channel(8);
     tokio::spawn(async move {
         loop {
-            let msg = read(&mut stream, max).await;
+            let msg = read(&mut stream, max)
+                .await
+                .map_err(|e| super::stream_error(&conn, e));
             let failed = msg.is_err();
             if tx.send(msg).await.is_err() || failed {
                 break;

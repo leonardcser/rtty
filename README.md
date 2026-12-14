@@ -79,9 +79,12 @@ RTTY has not undergone a security audit.
 
 ## Limitations
 
-- Sessions end when QUIC closes or after 15 minutes without traffic. There is no
-  reattach.
-- Input typed during an outage is queued and runs on recovery.
+- Sessions end when QUIC closes or after `--idle-timeout` seconds without a
+  response (5-900, default 900). After a long sleep RTTY probes before giving up.
+- Queued input runs if the same connection recovers, not on a fresh attach.
+- `--transport-status` reserves exit 255 for timeouts and 254 for SSH bootstrap
+  failures (including authentication errors). Remote exits 254 and 255 map to 1.
+  RTTY never reattaches. Only retry commands that are safe to repeat.
 - Only native interactive logins fall back to plain SSH on a five-second initial
   QUIC timeout. Use `--quic-only` to disable this.
 - Servers that kill all processes on SSH logout are not supported.

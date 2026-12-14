@@ -3,7 +3,7 @@ use quinn::{Connection, Endpoint};
 use std::{
     io,
     net::{SocketAddr, UdpSocket},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::time::sleep;
 
@@ -16,21 +16,37 @@ fn rebind(endpoint: &Endpoint, bind: SocketAddr) -> io::Result<()> {
     endpoint.rebind(socket)
 }
 
-pub async fn monitor(endpoint: Endpoint, connection: Connection, bind: SocketAddr) {
+pub async fn monitor(endpoint: Endpoint, connection: Connection, bind: SocketAddr, idle: Duration) {
     let mut received = connection.stats().udp_rx.datagrams;
+    let mut last_active = SystemTime::now();
     loop {
         tokio::select! {
-            _=connection.closed()=>return,
-            _=sleep(PROBE_INTERVAL)=>{
-                let current=connection.stats().udp_rx.datagrams;
-                if current==received {
-                    // An interface may still be unavailable. Keep trying until
-                    // the connection's negotiated idle timeout expires.
-                    let _=rebind(&endpoint,bind);
-                }
-                received=current;
-            }
+            _ = connection.closed() => return,
+            _ = sleep(PROBE_INTERVAL.min(idle / 2)) => {}
         }
+        let current = connection.stats().udp_rx.datagrams;
+        // macOS monotonic time excludes sleep. A wall-clock jump alone isn't
+        // proof of expiry: give the peer a chance to answer on the new path.
+        if last_active.elapsed().is_ok_and(|elapsed| elapsed >= idle) {
+            let _ = rebind(&endpoint, bind);
+            // Quinn still reads the previous socket. Drain queued pre-wake
+            // packets before measuring a full keepalive interval.
+            sleep(Duration::from_secs(1)).await;
+            let baseline = connection.stats().udp_rx.datagrams;
+            tokio::select! {
+                _ = connection.closed() => return,
+                _ = sleep(Duration::from_secs(3)) => {}
+            }
+            if connection.stats().udp_rx.datagrams == baseline {
+                connection.close(0u8.into(), b"idle timeout");
+                return;
+            }
+        } else if current == received {
+            let _ = rebind(&endpoint, bind);
+            continue;
+        }
+        received = current;
+        last_active = SystemTime::now();
     }
 }
 
@@ -43,6 +59,15 @@ mod tests {
 
     #[tokio::test]
     async fn blackholed_input_is_recovered_exactly_once() {
+        relayed_session(crate::DEFAULT_IDLE, false).await;
+    }
+
+    #[tokio::test]
+    async fn silent_path_reports_session_expiry() {
+        relayed_session(Duration::from_secs(1), true).await;
+    }
+
+    async fn relayed_session(idle: Duration, expire: bool) {
         use tokio::{net::UdpSocket, sync::oneshot};
         let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let mut buf = Vec::new();
@@ -85,12 +110,24 @@ mod tests {
             mode: Mode::Screen { fps: 60 },
             command: vec![],
         };
-        let (client, accepted) = tokio::join!(Client::connect(ticket, options), listener.accept());
+        let (client, accepted) = tokio::join!(
+            Client::connect_with_idle(ticket, options, false, idle),
+            listener.accept()
+        );
         let mut client = client.unwrap();
         let (mut server, _) = accepted.unwrap();
         timeout(Duration::from_secs(5), async {
             pause.send(()).unwrap();
             paused_rx.await.unwrap();
+            if expire {
+                let err = client
+                    .recv()
+                    .await
+                    .err()
+                    .expect("silent path must time out");
+                assert!(err.is::<crate::SessionExpired>(), "{err:#}");
+                return;
+            }
             client.send(Event::Input(b"first".to_vec())).await.unwrap();
             dropped_rx.await.unwrap();
             resume.send(()).unwrap();

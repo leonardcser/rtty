@@ -35,6 +35,12 @@ struct Args {
     /// Fail instead of opening an SSH shell if the QUIC handshake times out
     #[arg(long)]
     quic_only: bool,
+    /// Maximum seconds without a peer response, including suspend
+    #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(5..=900))]
+    idle_timeout: u64,
+    /// Reserve exit 255 for timeouts and 254 for failed SSH bootstrap
+    #[arg(long)]
+    transport_status: bool,
     /// Native passes through all bytes; screen is experimental text-grid sync
     #[arg(long, value_enum, default_value = "native")]
     mode: Display,
@@ -91,12 +97,35 @@ async fn main() -> Result<ExitCode> {
         command: args.command.clone(),
     };
     options.validate()?;
-    let (client, local_server) = bootstrap::connect(&args, options).await?;
+    let result = run(&args, options).await;
+    if args.transport_status {
+        match &result {
+            Err(err) if err.is::<bootstrap::SshUnavailable>() => {
+                eprintln!("rtty: {err:#}");
+                return Ok(ExitCode::from(254));
+            }
+            Err(err)
+                if err.is::<rtty_transport::SessionExpired>()
+                    || err.is::<rtty_transport::QuicTimeout>()
+                    || err.is::<tokio::time::error::Elapsed>() =>
+            {
+                eprintln!("rtty: {err:#}");
+                return Ok(ExitCode::from(255));
+            }
+            Ok(254 | 255) => return Ok(ExitCode::FAILURE),
+            _ => {}
+        }
+    }
+    Ok(ExitCode::from(result?.try_into().unwrap_or(1)))
+}
+
+async fn run(args: &Args, options: Options) -> Result<u32> {
+    let (client, local_server) = bootstrap::connect(args, options).await?;
     let result = terminal::interact(client, args.mode, args.stats).await;
     if let Some(mut child) = local_server {
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     }
-    Ok(ExitCode::from(result?.try_into().unwrap_or(1)))
+    result
 }
 
 #[cfg(test)]
