@@ -26,17 +26,61 @@ async fn automatic_ports_share_the_mosh_range_but_explicit_ports_are_exact() {
     assert!(Listener::bind(a.address).is_err());
 }
 
+fn native_options() -> Options {
+    Options {
+        mode: Mode::Native {
+            term: "xterm".into(),
+            colorterm: "truecolor".into(),
+        },
+        ..options()
+    }
+}
+
+#[tokio::test]
+async fn legacy_servers_negotiate_lz4_or_raw_output() {
+    let raw = b"rtty/1".to_vec();
+    for (protocols, lz4) in [
+        (vec![b"rtty/1-lz4".to_vec(), raw.clone()], true),
+        (vec![raw], false),
+    ] {
+        let (server, mut ticket) = listener().await;
+        let (cfg, cert) =
+            security::server_with_protocols(security::provider(false), protocols).unwrap();
+        server.endpoint.set_server_config(Some(cfg));
+        ticket.certificate = cert;
+        let (client, accepted) =
+            tokio::join!(Client::connect(ticket, native_options()), server.accept());
+        let (_input, replies) = client.unwrap().into_native();
+        let (mut server, _) = accepted.unwrap();
+        assert!(matches!(
+            (&server.output.encoder, &replies.decoder, lz4),
+            (NativeEncoder::Lz4, NativeDecoder::Lz4, true)
+                | (NativeEncoder::Raw, NativeDecoder::Raw, false)
+        ));
+        let writer = tokio::task::spawn_blocking(move || {
+            let mut data = Vec::new();
+            let code = replies
+                .write_to(|bytes| {
+                    data.extend_from_slice(bytes);
+                    Ok(())
+                })
+                .unwrap();
+            (data, code)
+        });
+        server.output.write(vec![42; 192]).await.unwrap();
+        server.output.finish(7).await.unwrap();
+        assert_eq!(writer.await.unwrap(), (vec![42; 192], 7));
+    }
+}
+
 #[tokio::test]
 async fn full_color_burst_larger_than_the_send_window_arrives_intact() {
     let (server, ticket) = listener().await;
-    let mut opts = options();
-    opts.mode = Mode::Native {
-        term: "xterm".into(),
-        colorterm: "truecolor".into(),
-    };
-    let (client, accepted) = tokio::join!(Client::connect(ticket, opts), server.accept());
+    let (client, accepted) =
+        tokio::join!(Client::connect(ticket, native_options()), server.accept());
     let mut client = client.unwrap();
     let (mut server, _) = accepted.unwrap();
+    assert!(matches!(server.output.encoder, NativeEncoder::Zstd(_)));
     let bytes = b"\x1b[38;2;127;1;255mA".repeat(6000);
     let color = b"\x1b[38;2;127;1;255mA".repeat(500);
     let send = async {
@@ -47,11 +91,9 @@ async fn full_color_burst_larger_than_the_send_window_arrives_intact() {
         server.output.finish(0).await.unwrap();
     };
     let receive = async {
-        let reply = client.recv().await.unwrap();
-        assert!(matches!(reply, Reply::Compressed { .. }));
-        assert_eq!(reply.into_output().unwrap(), color);
+        assert!(matches!(client.recv().await.unwrap(), Reply::Output(data) if data == color));
         for _ in 0..12 {
-            assert_eq!(client.recv().await.unwrap().into_output().unwrap(), bytes);
+            assert!(matches!(client.recv().await.unwrap(), Reply::Output(data) if data == bytes));
         }
         assert!(matches!(client.recv().await.unwrap(), Reply::Exit(0)));
     };

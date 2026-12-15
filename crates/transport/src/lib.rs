@@ -5,7 +5,8 @@ mod security;
 use anyhow::{Context, Result, ensure};
 use quinn::{Connection, Endpoint, SendStream, TransportConfig};
 use rtty_protocol::{
-    Event, Frame, Hello, MAX_CONTROL, MAX_PACKET, Options, Reply, Ticket, VERSION, decode, encode,
+    Event, Frame, Hello, MAX_CONTROL, MAX_PACKET, NativeDecoder, NativeEncoder, Options, Reply,
+    Ticket, VERSION, decode, encode,
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
@@ -93,7 +94,7 @@ impl Listener {
                 events: Events(events),
                 output: Output {
                     _endpoint: self.endpoint,
-                    compress: security::native_lz4(&conn),
+                    encoder: security::native_codec(&conn, &hello.options.mode).encoder()?,
                     conn,
                     send,
                     next_window_check: std::time::Instant::now(),
@@ -120,7 +121,26 @@ pub async fn read_ticket(input: &mut (impl AsyncRead + Unpin)) -> Result<Ticket>
 
 pub struct Client {
     input: ClientInput,
-    replies: mpsc::Receiver<Result<Reply>>,
+    replies: Replies,
+}
+
+pub struct Replies {
+    rx: mpsc::Receiver<Result<Reply>>,
+    decoder: NativeDecoder,
+}
+
+impl Replies {
+    /// Drain native output on the terminal writer thread, not the keyboard task.
+    pub fn write_to(mut self, mut write: impl FnMut(&[u8]) -> std::io::Result<()>) -> Result<u32> {
+        loop {
+            let reply = self.rx.blocking_recv().context("reply stream closed")??;
+            match self.decoder.decode(reply)? {
+                Reply::Output(bytes) => write(&bytes)?,
+                Reply::Exit(code) => return Ok(code),
+                _ => anyhow::bail!("expected native output"),
+            }
+        }
+    }
 }
 
 pub struct ClientInput {
@@ -202,6 +222,7 @@ impl Client {
             let conn = timeout(Duration::from_secs(5), connecting)
                 .await
                 .map_err(|_| QuicTimeout)??;
+            let decoder = security::native_codec(&conn, &options.mode).decoder()?;
             let (mut send, mut recv) = conn.open_bi().await?;
             let proof = security::proof(&conn, &ticket.token, b"client")?;
             framing::write(
@@ -232,16 +253,18 @@ impl Client {
                     conn,
                     send,
                 },
-                replies,
+                replies: Replies {
+                    rx: replies,
+                    decoder,
+                },
             })
         })
         .await
         .context("QUIC session authentication timed out")?
     }
 
-    /// Native sessions use only the reliable stream. The terminal writer can
-    /// consume its bounded queue directly, independently of keyboard input.
-    pub fn into_native(self) -> (ClientInput, mpsc::Receiver<Result<Reply>>) {
+    /// Native sessions use only the reliable stream.
+    pub fn into_native(self) -> (ClientInput, Replies) {
         (self.input, self.replies)
     }
 
@@ -251,7 +274,7 @@ impl Client {
 
     pub async fn recv(&mut self) -> Result<Reply> {
         tokio::select! {
-            reply=self.replies.recv()=>reply.context("reply stream closed")?,
+            reply = self.replies.rx.recv() => self.replies.decoder.decode(reply.context("reply stream closed")??),
             // A closed connection may still have reliable output, including
             // Exit, buffered in the reader. Drain it before reporting EOF.
             Ok(packet)=self.input.conn.read_datagram()=>Ok(Reply::Frame(decode(&packet)?)),
@@ -293,7 +316,7 @@ pub struct Output {
     _endpoint: Endpoint,
     conn: Connection,
     send: SendStream,
-    compress: bool,
+    encoder: NativeEncoder,
     next_window_check: std::time::Instant,
 }
 
@@ -323,7 +346,8 @@ impl Output {
         framing::write(&mut self.send, &reply).await
     }
     pub async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
-        self.send(Reply::output(bytes, self.compress)).await
+        let reply = self.encoder.output(bytes);
+        self.send(reply).await
     }
     pub async fn finish(mut self, code: u32) -> Result<()> {
         framing::write(&mut self.send, &Reply::Exit(code)).await?;

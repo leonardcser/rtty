@@ -107,10 +107,14 @@ pub async fn interact(client: Client, mode: Display, stats: bool) -> Result<u32>
     let mut counters = Counters::default();
     let code = match mode {
         Display::Native => {
-            let (mut input, mut replies) = client.into_native();
+            let (mut input, replies) = client.into_native();
             let mut writer = tokio::task::spawn_blocking(move || {
                 let mut bytes = 0;
-                let result = write_native(&mut replies, &mut bytes);
+                let result = replies.write_to(|data| {
+                    output(data)?;
+                    bytes += data.len();
+                    Ok(())
+                });
                 (result, bytes)
             });
             let forward = async {
@@ -162,18 +166,6 @@ impl Counters {
             "rtty: {} terminal bytes, {} screen updates, {} stale",
             self.bytes, self.frames, self.stale
         );
-    }
-}
-
-fn write_native(replies: &mut mpsc::Receiver<Result<Reply>>, bytes: &mut usize) -> Result<u32> {
-    loop {
-        let reply = replies.blocking_recv().context("reply stream closed")??;
-        if let Reply::Exit(code) = reply {
-            return Ok(code);
-        }
-        let data = reply.into_output()?;
-        output(&data)?;
-        *bytes += data.len();
     }
 }
 

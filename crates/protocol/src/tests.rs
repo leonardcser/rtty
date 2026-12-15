@@ -22,29 +22,61 @@ fn native_output_preserves_postcard_wire_format() {
 fn native_compression_is_optional_bounded_and_binary_safe() {
     let bytes: Vec<u8> = (0..=255).cycle().take(MAX_BLOCK).collect();
     assert!(matches!(
-        Reply::output(bytes.clone(), false),
+        NativeEncoder::Raw.output(bytes.clone()),
         Reply::Output(_)
     ));
-    assert!(matches!(
-        Reply::output(vec![0; 512], true),
-        Reply::Output(_)
-    ));
-    // Unique four-byte sequences give LZ4 nothing to match.
-    let literal: Vec<u8> = (0..1024u16).flat_map(u16::to_le_bytes).collect();
-    assert!(matches!(Reply::output(literal, true), Reply::Output(_)));
-    let encoded = encode(&Reply::output(bytes.clone(), true)).unwrap();
-    assert!(encoded.len() < bytes.len() / 2);
-    assert_eq!(
-        decode::<Reply>(&encoded).unwrap().into_output().unwrap(),
-        bytes
-    );
-    for raw_len in [0, 100, u32::MAX] {
-        let reply = Reply::Compressed {
-            raw_len,
-            payload: lz4_flex::compress(&[0; 99]),
-        };
-        assert!(reply.into_output().is_err());
+    for codec in [NativeCodec::Lz4, NativeCodec::Zstd] {
+        let mut encoder = codec.encoder().unwrap();
+        let mut decoder = codec.decoder().unwrap();
+        for literal in [vec![0; 191], (0..=255).collect(), vec![0; MAX_BLOCK + 1]] {
+            assert!(matches!(encoder.output(literal), Reply::Output(_)));
+        }
+        for block in [bytes.clone(), vec![0; 192]] {
+            let encoded = encode(&encoder.output(block.clone())).unwrap();
+            assert!(encoded.len() < block.len() / 2);
+            let decoded = decoder.decode(decode(&encoded).unwrap()).unwrap();
+            assert!(matches!(decoded, Reply::Output(data) if data == block));
+            assert_eq!(encoded[0], 3); // Compressed variant on the wire
+            let Reply::Compressed { payload, raw_len } = decode(&encoded).unwrap() else {
+                panic!()
+            };
+            let truncated = Reply::Compressed {
+                raw_len,
+                payload: payload[..payload.len() - 1].to_vec(),
+            };
+            assert!(decoder.decode(truncated).is_err());
+            for raw_len in [0, block.len() as u32 - 1, block.len() as u32 + 1, u32::MAX] {
+                let reply = Reply::Compressed {
+                    raw_len,
+                    payload: payload.clone(),
+                };
+                assert!(decoder.decode(reply).is_err());
+            }
+            for other in [NativeCodec::Raw, NativeCodec::Lz4, NativeCodec::Zstd] {
+                if other != codec {
+                    let mut wrong = other.decoder().unwrap();
+                    assert!(wrong.decode(decode(&encoded).unwrap()).is_err());
+                }
+            }
+        }
     }
+}
+
+#[test]
+fn native_zstd_requires_one_independent_frame_per_block() {
+    let first = zstd::bulk::compress(&[42; 512], 1).unwrap();
+    let second = zstd::bulk::compress(&[99; 512], 1).unwrap();
+    let joined = Reply::Compressed {
+        raw_len: 1024,
+        payload: [first, second.clone()].concat(),
+    };
+    let mut decoder = NativeCodec::Zstd.decoder().unwrap();
+    assert!(decoder.decode(joined).is_err());
+    let next = Reply::Compressed {
+        raw_len: 512,
+        payload: second,
+    };
+    assert!(matches!(decoder.decode(next).unwrap(), Reply::Output(data) if data == [99; 512]));
 }
 
 #[test]

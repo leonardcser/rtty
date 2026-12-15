@@ -30,7 +30,8 @@ async fn collect(client: &mut Client) -> (Vec<u8>, u32) {
     loop {
         match client.recv().await.unwrap() {
             Reply::Exit(code) => return (data, code),
-            reply => data.extend(reply.into_output().unwrap()),
+            Reply::Output(bytes) => data.extend(bytes),
+            _ => panic!("expected native output"),
         }
     }
 }
@@ -49,7 +50,7 @@ async fn native_disconnect_does_not_require_draining_output() {
     let (mut client, server) = session(native_mode(), "exec yes").await;
     let disconnect = async {
         let first = client.recv().await.unwrap();
-        assert!(!first.into_output().unwrap().is_empty());
+        assert!(matches!(first, Reply::Output(data) if !data.is_empty()));
         // Leave the receive queue unread while the child writes indefinitely.
         tokio::time::sleep(Duration::from_millis(200)).await;
         client.send(Event::Disconnect).await.unwrap();

@@ -1,5 +1,7 @@
+mod app;
 use crate::Plan;
 use anyhow::{Context, Result, ensure};
+pub use app::App;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::{
     io::{Read, Write},
@@ -114,6 +116,15 @@ struct Observer {
     bytes: usize,
 }
 impl Observer {
+    fn read_until(&mut self, deadline: Instant) -> Result<(), mpsc::RecvTimeoutError> {
+        let chunk = self
+            .chunks
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        self.bytes += chunk.len();
+        self.parser.process(&chunk);
+        Ok(())
+    }
+
     fn observe(&mut self, phase: char, goal: u32, timeout: Duration) -> Result<()> {
         self.track(phase, goal, timeout, |_| {})
     }
@@ -131,13 +142,12 @@ impl Observer {
                 Instant::now() < deadline,
                 "timed out waiting for marker {phase}{goal}"
             );
-            let chunk = self
-                .chunks
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .with_context(|| format!("waiting for {phase}{goal}: check the client, authentication and worker PATH"))?;
-            self.bytes += chunk.len();
-            self.parser.process(&chunk);
-            let y = if phase == 'D' { 29 } else { 0 };
+            self.read_until(deadline).with_context(|| {
+                format!(
+                    "waiting for {phase}{goal}: check the client, authentication and worker PATH"
+                )
+            })?;
+            let y = if phase == 'D' { ROWS - 1 } else { 0 };
             let row = self.parser.screen().contents_between(y, 0, y, 12);
             if let Some((tag, id)) = marker(&row)
                 && tag == phase
@@ -186,16 +196,7 @@ impl Observer {
             // Vary phase relative to the frame clock. Keep parsing output
             // during the gap so reader backlog doesn't inflate key latency.
             let due = Instant::now() + Duration::from_millis(25 + u64::from((n * 7) % 19));
-            while let Ok(chunk) = self
-                .chunks
-                .recv_timeout(due.saturating_duration_since(Instant::now()))
-            {
-                self.bytes += chunk.len();
-                self.parser.process(&chunk);
-                if Instant::now() >= due {
-                    break;
-                }
-            }
+            while Instant::now() < due && self.read_until(due).is_ok() {}
             let start = Instant::now();
             stdin.write_all(b"x")?;
             self.observe('L', n, timeout)?;
@@ -232,13 +233,16 @@ pub fn startup(runs: u32, command: impl Fn() -> Result<CommandBuilder>) -> Resul
     Ok((first, percentile(&samples, 50), percentile(&samples, 95)))
 }
 
+const ROWS: u16 = 30;
+const COLS: u16 = 100;
+
 fn session<T>(
     cmd: CommandBuilder,
     measure: impl FnOnce(&mut Observer, Box<dyn Write + Send>, Instant) -> Result<T>,
 ) -> Result<T> {
     let pair = native_pty_system().openpty(PtySize {
-        rows: 30,
-        cols: 100,
+        rows: ROWS,
+        cols: COLS,
         pixel_width: 1000,
         pixel_height: 600,
     })?;
@@ -257,7 +261,7 @@ fn session<T>(
         }
     });
     let mut observer = Observer {
-        parser: vt100::Parser::new(30.try_into()?, 100.try_into()?, 0),
+        parser: vt100::Parser::new(ROWS.try_into()?, COLS.try_into()?, 0),
         chunks,
         bytes: 0,
     };

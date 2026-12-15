@@ -45,26 +45,29 @@ with `--address <public-ip>`. SSH jump hosts do not forward UDP.
 
 ## Modes
 
-- **Native** (default) delivers every byte in order. Large output blocks use
-  lossless LZ4 when it saves space. Small updates go straight through.
+- **Native** (default) delivers every byte in order. RTTY compresses output
+  blocks of 192 bytes or more with Zstd when it saves space. It never waits to
+  fill a block. Older peers automatically use LZ4 or uncompressed output.
 - **Screen** (experimental) can skip stale redraws on slow links. It supports
   text only, without graphics or scrollback.
 
 ## Benchmarks
 
-How much does compression help on a slow link? Each native build ran twice on a
-simulated 24 Mbps link with 40 ms added round-trip latency. Each run measured 16
-keystrokes under load and, separately, recovery after a one-second burst of 60
-Hz RGB redraws.
+How long from a keypress to the new content reaching the terminal? These are
+median times from two runs per native build on a simulated 2 Mbps link with 40
+ms added round-trip latency.
 
-| Metric                        |    Without LZ4 |   With LZ4 |
-| ----------------------------- | -------------: | ---------: |
-| Median key latency under load |     100-117 ms |   84-96 ms |
-| Keys over 100 ms              |          20/32 |       8/32 |
-| Time for output to catch up   | Not within 1 s | 397-404 ms |
+| Workload                    | Previous (LZ4) | Current (Zstd) |
+| --------------------------- | -------------: | -------------: |
+| Neovim, 60 lines/s          |   48.1-48.2 ms |   45.7-46.0 ms |
+| Neovim, 60 pages/s          |   55.1-55.2 ms |   51.9-52.6 ms |
+| Lazygit, 30 diff scrolls/s  |   53.4-53.8 ms |   50.4-50.8 ms |
+| Lazygit, 20 file switches/s |   63.8-68.8 ms |   55.7-56.0 ms |
+| less, 60 lines/s            |   43.9-44.4 ms |   43.9-44.1 ms |
 
-These short tests measure terminal output, not displayed pixels. See the
-[benchmark guide](BENCHMARKS.md) to compare RTTY with SSH on your network.
+Compression can cost time on fast links. On plain loopback, Neovim paging went
+from 3.9-4.7 ms to 4.8-5.0 ms. These tests measure terminal output, not pixels.
+See the [benchmark guide](BENCHMARKS.md) to reproduce them or compare with SSH.
 
 ## Security
 
@@ -80,7 +83,8 @@ RTTY has not undergone a security audit.
 ## Limitations
 
 - Sessions end when QUIC closes or after `--idle-timeout` seconds without a
-  response (5-900, default 900). After a long sleep RTTY probes before giving up.
+  response (5-900, default 900). After a long sleep RTTY probes before giving
+  up.
 - Queued input runs if the same connection recovers, not on a fresh attach.
 - `--transport-status` reserves exit 255 for timeouts and 254 for SSH bootstrap
   failures (including authentication errors). Remote exits 254 and 255 map to 1.

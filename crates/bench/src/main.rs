@@ -4,7 +4,10 @@ mod workload;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, ValueEnum};
 use portable_pty::CommandBuilder;
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
 enum Target {
@@ -17,7 +20,7 @@ enum Target {
 
 #[derive(Args)]
 struct Plan {
-    /// Number of serialized input round trips
+    /// Serialized input round trips, or fixed-rate actions with --app
     #[arg(long,default_value_t=40,value_parser=clap::value_parser!(u32).range(1..=99999))]
     samples: u32,
     /// Idle time before each unloaded key; excluded from measured latency
@@ -42,6 +45,9 @@ struct Plan {
 struct Cli {
     #[arg(long, hide = true)]
     worker: bool,
+    /// Local application: --samples actions at --fps actions/second
+    #[arg(long, value_enum, conflicts_with_all = ["host", "startup", "per_cell", "burst", "frames", "gap_ms", "worker"])]
+    app: Option<measure::App>,
     /// Remote destination (requires rtty-bench in PATH except for --startup)
     #[arg(long)]
     host: Option<String>,
@@ -68,25 +74,16 @@ fn command(
     target: Target,
     args: &Cli,
     relay: Option<std::net::SocketAddr>,
+    worker: &Path,
 ) -> Result<CommandBuilder> {
     let host = args.host.as_deref();
-    let plan = &args.plan;
-    let startup = args.startup.is_some();
-    let exe = env::current_exe()?;
-    let worker = if startup {
-        PathBuf::from("sh")
-    } else if host.is_some() {
-        PathBuf::from("rtty-bench")
-    } else {
-        exe.clone()
-    };
     let mut cmd = match target {
         Target::Direct => {
             ensure!(host.is_none(), "direct is local only");
-            CommandBuilder::new(&worker)
+            CommandBuilder::new(worker)
         }
         Target::Native | Target::Screen => {
-            let mut cmd = CommandBuilder::new(exe.with_file_name("rtty"));
+            let mut cmd = CommandBuilder::new(env::current_exe()?.with_file_name("rtty"));
             if let Some(addr) = relay {
                 cmd.args([
                     "--port",
@@ -96,10 +93,10 @@ fn command(
                 ]);
             }
             if matches!(target, Target::Screen) {
-                cmd.args(["--mode", "screen", "--fps", &plan.fps.to_string()]);
+                cmd.args(["--mode", "screen", "--fps", &args.plan.fps.to_string()]);
             }
             cmd.args([host.unwrap_or("--local"), "--"]);
-            cmd.arg(&worker);
+            cmd.arg(worker);
             cmd
         }
         Target::Mosh => {
@@ -113,7 +110,7 @@ fn command(
                 "--",
                 host.unwrap_or("127.0.0.1"),
             ]);
-            cmd.arg(&worker);
+            cmd.arg(worker);
             cmd
         }
         Target::Ssh => {
@@ -124,22 +121,15 @@ fn command(
                 "--",
                 host.context("ssh requires --host")?,
             ]);
-            if !startup {
-                cmd.arg("rtty-bench");
-            }
+            cmd.arg(worker);
             cmd
         }
     };
     cmd.env("TERM", "xterm-256color");
-    if startup {
-        // SSH joins command arguments into a single shell command.
-        if matches!(target, Target::Ssh) {
-            cmd.arg(format!("sh -c '{PROBE}'"));
-        } else {
-            cmd.args(["-c", PROBE]);
-        }
-        return Ok(cmd);
-    }
+    Ok(cmd)
+}
+
+fn synthetic(mut cmd: CommandBuilder, plan: &Plan) -> Result<String> {
     if plan.per_cell {
         cmd.arg("--per-cell");
     }
@@ -155,7 +145,25 @@ fn command(
         "--fps",
         &plan.fps.to_string(),
     ]);
-    Ok(cmd)
+    let s = measure::run(cmd, plan)?;
+    let mut dense = motion(
+        if plan.burst { "burst " } else { "dense " },
+        &s.dense,
+        plan.frames,
+    );
+    if plan.burst {
+        dense.push_str(&s.dense.recovery_ms.map_or_else(
+            || ", not caught up".into(),
+            |ms| format!(", caught up after {ms:.2} ms"),
+        ));
+    }
+    Ok(format!(
+        "{}, {:.1} PTY KiB\n         {}\n         {}\n         {dense}",
+        latency("key   ", &s.key),
+        s.kib,
+        latency("loaded", &s.loaded),
+        motion("sparse", &s.sparse, plan.frames),
+    ))
 }
 
 fn motion(label: &str, motion: &measure::Motion, frames: u32) -> String {
@@ -181,34 +189,45 @@ fn latency(label: &str, keys: &measure::Latency) -> String {
     )
 }
 
-fn run(target: Target, args: &Cli) -> Result<String> {
-    if let Some(n) = args.startup {
-        let (first, p50, p95) = measure::startup(n, || command(target, args, None))?;
-        return Ok(format!(
-            "first {first:.2} ms, repeat p50/p95 {p50:.2}/{p95:.2} ms"
-        ));
+#[derive(Clone, Copy)]
+enum Workload {
+    Startup(u32),
+    App(measure::App),
+    Synthetic,
+}
+
+impl Workload {
+    fn run(self, target: Target, args: &Cli) -> Result<String> {
+        args.link.run(|relay| {
+            let launch = |worker: &std::path::Path| command(target, args, relay, worker);
+            match self {
+                Self::Startup(n) => {
+                    let (first, p50, p95) = measure::startup(n, || {
+                        let mut cmd = launch("sh".as_ref())?;
+                        // SSH joins arguments into a single shell command.
+                        if matches!(target, Target::Ssh) {
+                            cmd.arg(format!("-c '{PROBE}'"));
+                        } else {
+                            cmd.args(["-c", PROBE]);
+                        }
+                        Ok(cmd)
+                    })?;
+                    Ok(format!(
+                        "first {first:.2} ms, repeat p50/p95 {p50:.2}/{p95:.2} ms"
+                    ))
+                }
+                Self::App(app) => app.run(launch(app.program().as_ref())?, &args.plan),
+                Self::Synthetic => {
+                    let worker = if args.host.is_some() {
+                        PathBuf::from("rtty-bench")
+                    } else {
+                        env::current_exe()?
+                    };
+                    synthetic(launch(&worker)?, &args.plan)
+                }
+            }
+        })
     }
-    let s = args
-        .link
-        .run(|relay| measure::run(command(target, args, relay)?, &args.plan))?;
-    let mut dense = motion(
-        if args.plan.burst { "burst " } else { "dense " },
-        &s.dense,
-        args.plan.frames,
-    );
-    if args.plan.burst {
-        dense.push_str(&s.dense.recovery_ms.map_or_else(
-            || ", not caught up".into(),
-            |ms| format!(", caught up after {ms:.2} ms"),
-        ));
-    }
-    Ok(format!(
-        "{}, {:.1} PTY KiB\n         {}\n         {}\n         {dense}",
-        latency("key   ", &s.key),
-        s.kib,
-        latency("loaded", &s.loaded),
-        motion("sparse", &s.sparse, args.plan.frames),
-    ))
 }
 
 fn main() -> Result<()> {
@@ -216,8 +235,39 @@ fn main() -> Result<()> {
     if args.worker {
         return workload::run(&args.plan);
     }
+    let p = &args.plan;
+    let workload = match (args.startup, args.app) {
+        (Some(n), _) => {
+            println!("Startup: {n} launches per target per round");
+            Workload::Startup(n)
+        }
+        (_, Some(app)) => {
+            ensure!(
+                args.targets
+                    .iter()
+                    .all(|t| matches!(t, Target::Native | Target::Direct)),
+                "--app requires local native or direct targets"
+            );
+            println!("{app:?}: {} actions at {} Hz", p.samples, p.fps);
+            Workload::App(app)
+        }
+        _ => {
+            println!(
+                "{} keys ({} ms unloaded gap), {} frames at {} Hz, RGB per {}{}",
+                p.samples,
+                p.gap_ms,
+                p.frames,
+                p.fps,
+                if p.per_cell { "cell" } else { "row" },
+                if p.burst { ", half-clip burst" } else { "" }
+            );
+            Workload::Synthetic
+        }
+    };
     if args.targets.is_empty() {
-        args.targets = if args.host.is_some() {
+        args.targets = if matches!(workload, Workload::App(_)) {
+            vec![Target::Native]
+        } else if args.host.is_some() {
             vec![Target::Native, Target::Screen, Target::Ssh, Target::Mosh]
         } else if args.link.rtt_ms.is_some() {
             vec![Target::Native, Target::Screen]
@@ -233,25 +283,11 @@ fn main() -> Result<()> {
                 .all(|t| matches!(t, Target::Native | Target::Screen)),
         "link emulation requires local native or screen mode"
     );
-    if let Some(n) = args.startup {
-        println!("Startup: {n} launches per target per round");
-    } else {
-        let p = &args.plan;
-        println!(
-            "{} keys ({} ms unloaded gap), {} frames at {} Hz, RGB per {}{}",
-            p.samples,
-            p.gap_ms,
-            p.frames,
-            p.fps,
-            if p.per_cell { "cell" } else { "row" },
-            if p.burst { ", half-clip burst" } else { "" }
-        );
-    }
     let mut failed = false;
     for round in 1..=args.rounds {
         println!("Round {round}/{}", args.rounds);
         for &target in &args.targets {
-            match run(target, &args) {
+            match workload.run(target, &args) {
                 Ok(row) => println!("{:<8} {row}", format!("{target:?}")),
                 Err(e) => {
                     eprintln!("{target:?}: {e:#}");
