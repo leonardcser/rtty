@@ -16,6 +16,16 @@ fn geometry(size: Size) -> PtySize {
     }
 }
 
+#[cfg(unix)]
+fn input_writer(master: &dyn MasterPty) -> Result<std::fs::File> {
+    // portable-pty's writer sends LF and VEOF on drop. A raw client
+    // like tmux can forward both as keystrokes before SIGHUP arrives.
+    let fd = master.as_raw_fd().context("missing PTY master fd")?;
+    // SAFETY: the master owns the descriptor throughout the duplication.
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    Ok(std::fs::File::from(fd.try_clone_to_owned()?))
+}
+
 pub struct Pty {
     master: Box<dyn MasterPty + Send>,
     input: mpsc::Sender<Vec<u8>>,
@@ -41,6 +51,9 @@ impl Pty {
             cmd.env("COLORTERM", color);
         }
         let mut reader = pair.master.try_clone_reader()?;
+        #[cfg(unix)]
+        let mut writer = input_writer(&*pair.master)?;
+        #[cfg(not(unix))]
         let mut writer = pair.master.take_writer()?;
         let child = pair
             .slave
@@ -106,5 +119,34 @@ impl Drop for Shell {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_input_keeps_a_raw_terminal_quiet() -> Result<()> {
+        let pair = native_pty_system().openpty(PtySize::default())?;
+        let mut reader = pair.master.try_clone_reader()?;
+        let mut writer = input_writer(&*pair.master)?;
+        let mut marker = writer.try_clone()?;
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "stty raw -echo && printf R && exec cat"]);
+        let _child = Shell(pair.slave.spawn_command(cmd)?);
+        drop(pair.slave);
+        let mut ready = [0];
+        reader.read_exact(&mut ready)?;
+        assert_eq!(&ready, b"R");
+
+        // Any bytes injected on close must arrive before the marker.
+        writer.write_all(b"A")?;
+        drop(writer);
+        marker.write_all(b"B")?;
+        let mut received = [0; 2];
+        reader.read_exact(&mut received)?;
+        assert_eq!(&received, b"AB");
+        Ok(())
     }
 }
