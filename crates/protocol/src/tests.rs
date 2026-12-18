@@ -22,10 +22,10 @@ fn native_output_preserves_postcard_wire_format() {
 fn native_compression_is_optional_bounded_and_binary_safe() {
     let bytes: Vec<u8> = (0..=255).cycle().take(MAX_BLOCK).collect();
     assert!(matches!(
-        NativeEncoder::Raw.output(bytes.clone()),
+        Encoder::Raw.output(bytes.clone()),
         Reply::Output(_)
     ));
-    for codec in [NativeCodec::Lz4, NativeCodec::Zstd] {
+    for codec in [Codec::Lz4, Codec::Zstd] {
         let mut encoder = codec.encoder().unwrap();
         let mut decoder = codec.decoder().unwrap();
         for literal in [vec![0; 191], (0..=255).collect(), vec![0; MAX_BLOCK + 1]] {
@@ -52,7 +52,7 @@ fn native_compression_is_optional_bounded_and_binary_safe() {
                 };
                 assert!(decoder.decode(reply).is_err());
             }
-            for other in [NativeCodec::Raw, NativeCodec::Lz4, NativeCodec::Zstd] {
+            for other in [Codec::Raw, Codec::Lz4, Codec::Zstd] {
                 if other != codec {
                     let mut wrong = other.decoder().unwrap();
                     assert!(wrong.decode(decode(&encoded).unwrap()).is_err());
@@ -70,7 +70,7 @@ fn native_zstd_requires_one_independent_frame_per_block() {
         raw_len: 1024,
         payload: [first, second.clone()].concat(),
     };
-    let mut decoder = NativeCodec::Zstd.decoder().unwrap();
+    let mut decoder = Codec::Zstd.decoder().unwrap();
     assert!(decoder.decode(joined).is_err());
     let next = Reply::Compressed {
         raw_len: 512,
@@ -103,22 +103,32 @@ fn frame(text: &str) -> Frame {
 
 #[test]
 fn both_compressed_and_literal_frames_round_trip() {
-    for text in [String::new(), "λ\x1b[0m".into(), "hello world".repeat(5000)] {
-        let bytes = encode(&frame(&text)).unwrap();
-        if text.len() > 100 {
-            assert!(bytes.len() < text.len() / 10);
+    for codec in [Codec::Lz4, Codec::Zstd] {
+        let mut encoder = codec.encoder().unwrap();
+        let mut decoder = codec.decoder().unwrap();
+        for text in [String::new(), "λ\x1b[0m".into(), "hello world".repeat(5000)] {
+            let mut source = frame(&text);
+            source.compress(&mut encoder);
+            let bytes = encode(&source).unwrap();
+            if text.len() > 100 {
+                assert!(bytes.len() < text.len() / 10);
+            }
+            let f = decode::<Frame>(&bytes).unwrap();
+            assert_eq!((f.id, f.base), (30, 28));
+            let Reply::Frame(decoded) = decoder.decode(Reply::Frame(f)).unwrap() else {
+                panic!()
+            };
+            assert_eq!(decoded.bytes().unwrap(), text.as_bytes());
         }
-        let f = decode::<Frame>(&bytes).unwrap();
-        assert_eq!((f.id, f.base), (30, 28));
-        assert_eq!(f.unpack().unwrap(), text.as_bytes());
     }
 }
 
 #[test]
 fn invalid_lz4_sizes_fail_before_use() {
     let mut f = frame(&"r".repeat(512));
+    f.compress(&mut Encoder::Lz4);
     f.raw_len += 1;
-    assert!(f.clone().unpack().is_err());
+    assert!(Decoder::Lz4.decode(Reply::Frame(f.clone())).is_err());
     f.raw_len = u32::MAX;
-    assert!(f.unpack().is_err());
+    assert!(Decoder::Lz4.decode(Reply::Frame(f)).is_err());
 }

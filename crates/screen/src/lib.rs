@@ -128,12 +128,60 @@ impl Terminal {
             }
         };
         let (base, text) = match self.history.get(self.ack) {
-            Some(previous) if !force_full => (self.ack, screen.state_diff(previous)),
+            Some(previous) if !force_full => (self.ack, delta(&screen, previous)),
             _ => (0, screen.state_formatted()),
         };
         self.id += 1;
         self.history.push(self.id, screen);
         Frame::new(self.id, base, self.size, text)
+    }
+}
+
+// Try a whole-screen scroll on the replica, not on the user's terminal.
+// The residual diff restores fixed rows (status bars etc.) and corrects
+// any mismatch. The shift estimate affects size, never which cells we send.
+fn delta(screen: &Screen, previous: &Screen) -> String {
+    let plain = screen.state_diff(previous);
+    if plain.len() < 512 {
+        return plain;
+    }
+    let (rows, cols) = screen.size();
+    let height = i32::from(rows.get());
+    let limit = 8.min(height - 1);
+    let mut best = height / 3;
+    let mut shift = 0;
+    for n in -limit..=limit {
+        let mut matching = 0;
+        for row in 0.max(-n)..height.min(height - n) {
+            let mut occupied = false;
+            if (0..cols.get()).all(|col| {
+                let cell = screen.cell(row as u16, col);
+                occupied |= cell.is_some_and(vt100::Cell::has_contents);
+                cell == previous.cell((row + n) as u16, col)
+            }) && occupied
+            {
+                matching += 1;
+            }
+        }
+        if matching > best || (n == 0 && matching == best) {
+            best = matching;
+            shift = n;
+        }
+    }
+    if shift == 0 {
+        return plain;
+    }
+    let mut parser = Parser::new(rows, cols, 0);
+    // Recreate the replica's view. Cloning the application screen also
+    // copies its scroll margins, which aren't transmitted in snapshots.
+    parser.process(previous.state_formatted().as_bytes());
+    let mut text = format!("\x1b[{}{}", shift.abs(), if shift > 0 { 'S' } else { 'T' });
+    parser.process(text.as_bytes());
+    text.push_str(&screen.state_diff(parser.screen()));
+    if text.len() < plain.len() {
+        text
+    } else {
+        plain
     }
 }
 
@@ -169,7 +217,7 @@ impl Replica {
             );
             *parser.screen_mut() = previous.clone();
         }
-        parser.process(&frame.unpack()?);
+        parser.process(frame.bytes()?);
         let screen = parser.screen();
         let text = match self.history.get(self.id) {
             Some(old) if old.size() == screen.size() => screen.state_diff(old),

@@ -38,15 +38,12 @@ fn native_options() -> Options {
 
 #[tokio::test]
 async fn legacy_servers_use_their_negotiated_codec_without_recovery() {
-    use rtty_protocol::NativeCodec;
+    use rtty_protocol::Codec;
     let raw = b"rtty/1".to_vec();
     for (protocols, codec) in [
-        (
-            vec![b"rtty/1-zstd".to_vec(), raw.clone()],
-            NativeCodec::Zstd,
-        ),
-        (vec![b"rtty/1-lz4".to_vec(), raw.clone()], NativeCodec::Lz4),
-        (vec![raw], NativeCodec::Raw),
+        (vec![b"rtty/1-zstd".to_vec(), raw.clone()], Codec::Zstd),
+        (vec![b"rtty/1-lz4".to_vec(), raw.clone()], Codec::Lz4),
+        (vec![raw], Codec::Raw),
     ] {
         let (server, mut ticket) = listener().await;
         let (cfg, cert) =
@@ -67,6 +64,34 @@ async fn legacy_servers_use_their_negotiated_codec_without_recovery() {
         assert!(matches!(output, Reply::Output(data) if data == [42; 192]));
         assert!(matches!(replies.recv().await.unwrap(), Reply::Exit(7)));
     }
+}
+
+#[tokio::test]
+async fn recovery_peers_without_screen_zstd_use_lz4_for_frames() {
+    let (server, mut ticket) = listener().await;
+    let (cfg, cert) = security::server_with_protocols(
+        security::provider(false),
+        vec![b"rtty/1-zstd-recovery".to_vec()],
+    )
+    .unwrap();
+    server.endpoint.set_server_config(Some(cfg));
+    ticket.certificate = cert;
+    let (client, accepted) = tokio::join!(Client::connect(ticket, options()), server.accept());
+    let mut client = client.unwrap();
+    let (server, opts) = accepted.unwrap();
+    assert!(matches!(server.output.encoder, Encoder::Lz4));
+    let (mut session, _writer) = server.start();
+    let text = "color".repeat(1000);
+    let frame = Frame::new(2, 1, opts.size, text.clone()).unwrap();
+    assert!(session.publish(frame, None).unwrap());
+    let Reply::Frame(delta) = timeout(Duration::from_secs(2), client.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(delta.bytes().unwrap(), text.as_bytes());
 }
 
 #[tokio::test]
@@ -104,7 +129,7 @@ async fn full_color_burst_larger_than_the_send_window_arrives_intact() {
         tokio::join!(Client::connect(ticket, native_options()), server.accept());
     let mut client = client.unwrap();
     let (mut server, _) = accepted.unwrap();
-    assert!(matches!(server.output.encoder, NativeEncoder::Zstd(_)));
+    assert!(matches!(server.output.encoder, Encoder::Zstd(_)));
     let bytes = b"\x1b[38;2;127;1;255mA".repeat(6000);
     let color = b"\x1b[38;2;127;1;255mA".repeat(500);
     let send = async {
@@ -137,6 +162,7 @@ async fn hybrid_session_authenticates_and_delivers_input() {
     let (server, negotiated) = accepted.unwrap();
     assert_eq!(negotiated.size, size);
     assert!(matches!(negotiated.mode, Mode::Screen { fps: 60 }));
+    assert!(matches!(server.output.encoder, Encoder::Zstd(_)));
     let (mut session, writer) = server.start();
     let task = tokio::spawn(writer);
     client.send(Event::Input(vec![0, 1, 255])).await.unwrap();
@@ -146,16 +172,23 @@ async fn hybrid_session_authenticates_and_delivers_input() {
     );
     assert!(
         session
-            .publish(Frame::new(2, 1, size, "hello".into()).unwrap(), None)
+            .publish(Frame::new(2, 1, size, "hello".repeat(1000)).unwrap(), None)
             .unwrap()
     );
-    assert!(matches!(client.recv().await.unwrap(),Reply::Frame(f) if f.id==2));
+    assert!(
+        matches!(client.recv().await.unwrap(),Reply::Frame(f) if f.id==2 && f.bytes().unwrap()==b"hello".repeat(1000))
+    );
     assert!(
         !session
-            .publish(Frame::new(3, 0, size, "final".into()).unwrap(), Some(42))
+            .publish(
+                Frame::new(3, 0, size, "final".repeat(1000)).unwrap(),
+                Some(42)
+            )
             .unwrap()
     );
-    assert!(matches!(client.recv().await.unwrap(),Reply::Frame(f) if f.id==3));
+    assert!(
+        matches!(client.recv().await.unwrap(),Reply::Frame(f) if f.id==3 && f.bytes().unwrap()==b"final".repeat(1000))
+    );
     assert!(matches!(client.recv().await.unwrap(), Reply::Exit(42)));
     task.await.unwrap().unwrap();
 }

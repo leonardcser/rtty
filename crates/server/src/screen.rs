@@ -1,5 +1,7 @@
+mod delivery;
 use crate::{Pty, input};
 use anyhow::Result;
+use delivery::Delivery;
 use rtty_protocol::{Event, Size};
 use rtty_screen::Terminal;
 use rtty_transport::Server;
@@ -9,23 +11,27 @@ use tokio::time::{Instant, sleep_until};
 // No periodic wakeups when idle. A missed datagram at the end of a burst is
 // repaired reliably even when there is never another PTY write.
 struct Schedule {
+    delivery: Delivery,
     interval: Duration,
     next: Instant,
     dirty: bool,
     full: bool,
     repair: Option<(u64, Instant)>,
     sync_deadline: Option<Instant>,
+    batch: Option<Instant>,
 }
 
 impl Schedule {
     fn new(fps: u16) -> Self {
         Self {
+            delivery: Delivery::default(),
             interval: Duration::from_secs_f64(1.0 / f64::from(fps)),
             next: Instant::now(),
             dirty: true,
             full: true,
             repair: None,
             sync_deadline: None,
+            batch: None,
         }
     }
     // DEC 2026 can span many PTY reads. Never let a missing end sequence
@@ -40,9 +46,21 @@ impl Schedule {
             .sync_deadline
             .get_or_insert(now + Duration::from_millis(150))
     }
+    // One action can produce several writes or even several complete redraws.
+    // Bound the wait from the first write, never the most recent one.
+    fn batch(&mut self, now: Instant, interactive: bool) {
+        if interactive || now >= self.next {
+            self.batch.get_or_insert(now + Duration::from_millis(4));
+        }
+    }
     fn deadline(&self) -> Option<Instant> {
         if self.dirty {
-            Some(self.next.max(self.sync_deadline.unwrap_or(self.next)))
+            let due = self.sync_deadline.or(self.batch).unwrap_or(self.next);
+            Some(if self.full {
+                due
+            } else {
+                self.delivery.deadline(due)
+            })
         } else {
             self.repair.map(|(_, at)| at)
         }
@@ -57,11 +75,14 @@ impl Schedule {
                 self.next = now + self.interval;
             }
         }
+        self.batch = None;
         self.dirty = false;
         self.full = false;
+        self.delivery.sent(id, now, delay);
         self.repair = unreliable.then_some((id, now + delay));
     }
     fn ack(&mut self, id: u64) {
+        self.delivery.ack(id, Instant::now());
         if self.repair.is_some_and(|(last, _)| last == id) {
             self.repair = None;
         }
@@ -111,10 +132,12 @@ pub async fn run(
                 };
                 let response = term.process(&bytes?);
                 if !response.is_empty() { pty.write(response).await?; }
-                if !clock.redraw(term.holding_redraw(), Instant::now()) {
-                    continue;
-                }
-                if !std::mem::take(&mut awaiting_response) {continue;}
+                let now = Instant::now();
+                let holding = term.holding_redraw();
+                if !clock.redraw(holding, now) {continue;}
+                let interactive = std::mem::take(&mut awaiting_response);
+                clock.batch(now, interactive);
+                continue;
             }
             _ = async {sleep_until(deadline.unwrap()).await}, if deadline.is_some() => {}
         }
@@ -144,6 +167,24 @@ mod tests {
         assert!(c.redraw(true, deadline));
         assert!(c.redraw(false, deadline));
         assert_eq!(c.deadline(), Some(start));
+    }
+    #[test]
+    fn a_burst_has_one_deadline_unless_a_synchronized_redraw_opens() {
+        let mut c = Schedule::new(60);
+        let now = c.next;
+        c.sent(1, false, Duration::ZERO, now);
+        c.redraw(false, now);
+        c.batch(now, true);
+        let due = c.deadline().unwrap();
+        assert!(due > now && due < c.next);
+        c.batch(now + Duration::from_millis(2), true);
+        assert_eq!(c.deadline(), Some(due));
+        assert!(!c.redraw(true, now));
+        assert!(c.deadline().unwrap() > due);
+        c.redraw(false, due);
+        assert_eq!(c.deadline(), Some(due));
+        c.sent(2, false, Duration::ZERO, due);
+        assert!(c.deadline().is_none());
     }
     #[test]
     fn jitter_does_not_accumulate_and_idle_time_cannot_bank_frames() {
@@ -180,6 +221,24 @@ mod tests {
         assert!(c.deadline().is_some());
         c.ack(5);
         assert!(c.deadline().is_none());
+    }
+    #[test]
+    fn pressure_only_defers_replaceable_redraws() {
+        let mut c = Schedule::new(60);
+        let start = c.next;
+        let at = |ms| start + Duration::from_millis(ms);
+        for id in 1..=4 {
+            c.sent(id, true, Duration::from_millis(300), at(20 * id));
+        }
+        c.delivery.ack(1, at(120));
+        c.delivery.ack(2, at(190));
+        c.delivery.ack(3, at(230));
+        assert_eq!(c.deadline(), Some(at(380)));
+        c.redraw(false, at(240));
+        c.batch(at(240), true);
+        assert_eq!(c.deadline(), Some(at(380)));
+        c.full = true;
+        assert_eq!(c.deadline(), Some(at(244)));
     }
     #[test]
     fn queued_output_uses_frame_budget_not_round_trip_time() {

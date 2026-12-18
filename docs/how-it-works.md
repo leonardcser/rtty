@@ -44,6 +44,38 @@ The ordered stream carries every message. A datagram can fill a gap early but
 cannot skip one. The receiver delivers each message once. Screen updates have
 their own datagrams and do not use this mechanism.
 
+### Screen mode
+
+`--mode screen` keeps keystrokes ordered, but lets a newer view replace a
+pending one. The server parses every PTY byte. It groups writes for up to
+4 ms when starting a redraw or responding to a key. This helps when an app
+clears the selection and draws its replacement in separate writes. It also
+honors synchronized output, with a 150 ms timeout for a missing end marker.
+
+A delta describes the change from a screen the client has acknowledged. For
+scrolling, it can tell the client's offscreen copy to shift rows, then patch
+what changed, including fixed status bars. The client compares that complete
+view with what's actually visible and wraps the repaint in synchronized output.
+It never scrolls the physical terminal just because a packet said to shift rows.
+
+Peers negotiate Zstd for independent screen updates, or LZ4 with older peers.
+A delta that fits one QUIC datagram can skip a lost predecessor. If updates
+stop before the last one is acknowledged, the server sends a reliable snapshot.
+Large updates and the final screen use the reliable stream. A write already in
+that stream can still delay a newer view.
+
+The server times updates until the client acknowledges the repaint. If two
+successive replies take more than 25 ms longer than the baseline, the server
+lets outstanding views drain before publishing another. It still reads the PTY
+and handles input. The wait ends by the usual repair deadline, even if an ACK
+never arrives. The first frame sent with no updates outstanding establishes a
+fresh baseline, so a longer round trip need not mean permanent throttling.
+See the [scheduling measurements](../benchmarks/adaptive.md).
+
+Screen mode is experimental. It can't preserve arbitrary terminal graphics,
+scrollback or side effects. Use native mode when every byte matters. See the
+[alternate-screen measurements](../benchmarks/screen.md).
+
 ### Typing prediction
 
 With `--predict`, native mode shows typed characters before the server echoes

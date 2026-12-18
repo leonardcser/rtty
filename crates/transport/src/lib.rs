@@ -7,8 +7,8 @@ use anyhow::{Context, Result, ensure};
 use delivery::Sender;
 use quinn::{Connection, Endpoint, TransportConfig};
 use rtty_protocol::{
-    Event, Frame, Hello, MAX_CONTROL, MAX_PACKET, Mode, NativeDecoder, NativeEncoder, Options,
-    Reply, Ticket, VERSION, decode, encode,
+    Decoder, Encoder, Event, Frame, Hello, MAX_CONTROL, MAX_PACKET, Mode, Options, Reply, Ticket,
+    VERSION, decode, encode,
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
@@ -131,7 +131,7 @@ pub struct Client {
 
 pub struct Replies {
     rx: mpsc::Receiver<Result<Reply>>,
-    decoder: NativeDecoder,
+    decoder: Decoder,
 }
 
 impl Replies {
@@ -281,7 +281,7 @@ impl Client {
             // Exit, buffered in the reader. Drain it before reporting EOF.
             // In native mode delivery owns the datagram queue.
             Ok(packet) = self.input.conn.read_datagram(), if self.screen => {
-                Ok(Reply::Frame(decode(&packet)?))
+                self.replies.decoder.decode(Reply::Frame(decode(&packet)?))
             }
         }
     }
@@ -325,7 +325,7 @@ pub struct Output {
     _endpoint: Endpoint,
     conn: Connection,
     send: Sender,
-    encoder: NativeEncoder,
+    encoder: Encoder,
     next_window_check: std::time::Instant,
 }
 
@@ -339,6 +339,7 @@ pub struct Session {
     conn: Connection,
     pub events: Events,
     latest: watch::Sender<Option<Reliable>>,
+    encoder: Encoder,
 }
 
 impl Output {
@@ -368,11 +369,12 @@ impl Output {
 impl Server {
     /// Screen updates have one replaceable pending slot. The last snapshot
     /// must be delivered before the exit status.
-    pub fn start(self) -> (Session, impl Future<Output = Result<()>>) {
+    pub fn start(mut self) -> (Session, impl Future<Output = Result<()>>) {
         let (latest, mut rx) = watch::channel(None::<Reliable>);
         let session = Session {
             conn: self.output.conn.clone(),
             events: self.events,
+            encoder: std::mem::replace(&mut self.output.encoder, Encoder::Raw),
             latest,
         };
         let writer = async move {
@@ -395,7 +397,8 @@ impl Session {
         (self.conn.rtt() * 2).clamp(Duration::from_millis(80), Duration::from_secs(1))
     }
     /// True when the update may be lost and needs an idle repair timer.
-    pub fn publish(&self, frame: Frame, exit: Option<u32>) -> Result<bool> {
+    pub fn publish(&mut self, mut frame: Frame, exit: Option<u32>) -> Result<bool> {
+        frame.compress(&mut self.encoder);
         if frame.base != 0 && exit.is_none() {
             let bytes = encode(&frame)?;
             if bytes.len() <= self.conn.max_datagram_size().unwrap_or(0) {

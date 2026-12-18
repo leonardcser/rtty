@@ -121,54 +121,57 @@ pub const MAX_BLOCK: usize = 16 * 1024;
 
 /// Negotiated once by TLS, not repeated in each compressed reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NativeCodec {
+pub enum Codec {
     Raw,
     Lz4,
     Zstd,
 }
 
 // One bulk context per direction. Blocks share scratch space, not history.
-pub enum NativeEncoder {
+pub enum Encoder {
     Raw,
     Lz4,
     Zstd(zstd::bulk::Compressor<'static>),
 }
 
-pub enum NativeDecoder {
+pub enum Decoder {
     Raw,
     Lz4,
     Zstd(zstd::bulk::Decompressor<'static>),
 }
 
-impl NativeCodec {
-    pub fn encoder(self) -> Result<NativeEncoder> {
+impl Codec {
+    pub fn encoder(self) -> Result<Encoder> {
         Ok(match self {
-            Self::Raw => NativeEncoder::Raw,
-            Self::Lz4 => NativeEncoder::Lz4,
-            Self::Zstd => NativeEncoder::Zstd(zstd::bulk::Compressor::new(1)?),
+            Self::Raw => Encoder::Raw,
+            Self::Lz4 => Encoder::Lz4,
+            Self::Zstd => Encoder::Zstd(zstd::bulk::Compressor::new(1)?),
         })
     }
 
-    pub fn decoder(self) -> Result<NativeDecoder> {
+    pub fn decoder(self) -> Result<Decoder> {
         Ok(match self {
-            Self::Raw => NativeDecoder::Raw,
-            Self::Lz4 => NativeDecoder::Lz4,
-            Self::Zstd => NativeDecoder::Zstd(zstd::bulk::Decompressor::new()?),
+            Self::Raw => Decoder::Raw,
+            Self::Lz4 => Decoder::Lz4,
+            Self::Zstd => Decoder::Zstd(zstd::bulk::Decompressor::new()?),
         })
     }
 }
 
-impl NativeEncoder {
+impl Encoder {
+    fn compress(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+        match self {
+            Self::Raw => None,
+            Self::Lz4 => Some(lz4_flex::compress(bytes)),
+            Self::Zstd(encoder) => encoder.compress(bytes).ok(),
+        }
+    }
+
     pub fn output(&mut self, bytes: Vec<u8>) -> Reply {
         if !(192..=MAX_BLOCK).contains(&bytes.len()) {
             return Reply::Output(bytes);
         }
-        let compressed = match self {
-            Self::Raw => None,
-            Self::Lz4 => Some(lz4_flex::compress(&bytes)),
-            Self::Zstd(encoder) => encoder.compress(&bytes).ok(),
-        };
-        match compressed {
+        match self.compress(&bytes) {
             Some(payload) if payload.len() + 4 < bytes.len() => Reply::Compressed {
                 raw_len: bytes.len() as u32,
                 payload,
@@ -178,12 +181,22 @@ impl NativeEncoder {
     }
 }
 
-impl NativeDecoder {
+impl Decoder {
     pub fn decode(&mut self, reply: Reply) -> Result<Reply> {
-        let Reply::Compressed { raw_len, payload } = reply else {
-            return Ok(reply);
-        };
-        Ok(Reply::Output(self.unpack(&payload, raw_len, MAX_BLOCK)?))
+        match reply {
+            Reply::Compressed { raw_len, payload } => {
+                Ok(Reply::Output(self.unpack(&payload, raw_len, MAX_BLOCK)?))
+            }
+            Reply::Frame(mut frame) => {
+                if frame.raw_len != 0 {
+                    frame.payload = self.unpack(&frame.payload, frame.raw_len, MAX_TEXT)?;
+                    frame.raw_len = 0;
+                }
+                ensure!(frame.payload.len() <= MAX_TEXT, "oversize screen");
+                Ok(Reply::Frame(frame))
+            }
+            other => Ok(other),
+        }
     }
 
     fn unpack(&mut self, payload: &[u8], raw_len: u32, limit: usize) -> Result<Vec<u8>> {
@@ -222,30 +235,32 @@ pub struct Frame {
 impl Frame {
     pub fn new(id: u64, base: u64, size: Size, text: String) -> Result<Self> {
         ensure!(text.len() <= MAX_TEXT, "screen exceeds protocol limit");
-        let mut raw_len = 0;
-        let mut payload = text.into_bytes();
-        if payload.len() >= 128 {
-            let compressed = lz4_flex::compress(&payload);
-            if compressed.len() < payload.len() {
-                raw_len = payload.len() as u32;
-                payload = compressed;
-            }
-        }
         Ok(Self {
             id,
             base,
             size,
-            raw_len,
-            payload,
+            raw_len: 0,
+            payload: text.into_bytes(),
         })
     }
 
-    pub fn unpack(self) -> Result<Vec<u8>> {
-        if self.raw_len == 0 {
-            ensure!(self.payload.len() <= MAX_TEXT, "oversize screen");
-            return Ok(self.payload);
+    pub fn compress(&mut self, encoder: &mut Encoder) {
+        if self.raw_len == 0
+            && self.payload.len() >= 128
+            && let Some(bytes) = encoder.compress(&self.payload)
+            && bytes.len() < self.payload.len()
+        {
+            self.raw_len = self.payload.len() as u32;
+            self.payload = bytes;
         }
-        NativeDecoder::Lz4.unpack(&self.payload, self.raw_len, MAX_TEXT)
+    }
+
+    pub fn bytes(&self) -> Result<&[u8]> {
+        ensure!(
+            self.raw_len == 0 && self.payload.len() <= MAX_TEXT,
+            "invalid decoded frame"
+        );
+        Ok(&self.payload)
     }
 }
 

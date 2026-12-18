@@ -24,15 +24,16 @@ impl Run for Typing {
         Ok(())
     }
 
-    fn key(&self, n: u32) -> u8 {
-        b'a' + (n % 26) as u8
+    fn key(&self, n: u32) -> &[u8] {
+        let index = (n % 26) as usize;
+        &b"abcdefghijklmnopqrstuvwxyz"[index..=index]
     }
 
     fn visible(&self, screen: &vt100::Screen) -> Option<u32> {
         let text = screen.contents();
         let line = text.lines().find_map(|line| line.strip_prefix('$'))?;
         let typed = line.trim_start().bytes().zip(0..);
-        Some(typed.take_while(|&(key, n)| key == self.key(n)).count() as u32)
+        Some(typed.take_while(|&(key, n)| [key] == self.key(n)).count() as u32)
     }
 
     fn quit(&self) -> &'static [u8] {

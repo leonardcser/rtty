@@ -37,10 +37,14 @@ case $mbps in
     *kbit) kbps=${mbps%kbit} ;;
     *) kbps=$((mbps * 1000)) ;;
 esac
-bytes=$((kbps * 125))
-burst=$((bytes / 500 > 3000 ? bytes / 500 : 3000))
-# Keep room for at least three full packets even below 360 kbit/s.
-tc qdisc add dev client root tbf rate "${kbps}kbit" burst "$burst" limit "$((bytes / 10 > 4500 ? bytes / 10 : 4500))"
+downlink() { # add|change, kbit/s
+    local bytes=$(($2 * 125))
+    # Keep room for at least three full packets even below 360 kbit/s.
+    tc qdisc "$1" dev client root tbf rate "${2}kbit" \
+        burst "$((bytes / 500 > 3000 ? bytes / 500 : 3000))" \
+        limit "$((bytes / 10 > 4500 ? bytes / 10 : 4500))"
+}
+downlink add "$kbps"
 uplink=()
 if [[ $loss == burst ]]; then
     # Enter a complete outage with probability 2%, leave with probability 40%.
@@ -58,7 +62,31 @@ fi
 
 mkdir -p /run/sshd
 on "$server" /usr/sbin/sshd
+# Optional downlink changes: seconds since the previous event and new kbit/s.
+# Use one client so the start marker identifies a single navigation burst.
+if [[ -n ${RATES:-} ]]; then
+    read -ra steps <<<"$RATES"
+    for step in "${steps[@]}"; do
+        [[ $step =~ ^[0-9]+([.][0-9]+)?:[1-9][0-9]*$ ]] || { echo "expected seconds:kbit, got $step" >&2; exit 1; }
+    done
+    export RTTY_BENCH_START=/run/first-key
+    (
+        until [[ -f $RTTY_BENCH_START ]]; do sleep .005; done
+        for step in "${steps[@]}"; do
+            sleep "${step%:*}"
+            downlink change "${step#*:}"
+            echo "downlink: ${step#*:}kbit"
+        done
+    ) & changes=$!
+fi
 on "$client" "$@" || status=$?
+if [[ -n ${changes:-} ]]; then
+    if kill "$changes" 2>/dev/null; then
+        echo 'client exited before all downlink changes' >&2
+        status=${status:-1}
+    fi
+    wait "$changes" || status=${status:-1}
+fi
 # Egress counters include setup, headers, retransmissions and all clients in this run.
 for dev in client server; do
     tc -s qdisc show dev "$dev" | awk -v dev="$dev" '$1 == "Sent" {print "to", dev ":", $2, "bytes,", $4, "packets"}'

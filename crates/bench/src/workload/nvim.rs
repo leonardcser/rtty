@@ -87,8 +87,8 @@ impl Run for Scroll {
         Ok(())
     }
 
-    fn key(&self, _: u32) -> u8 {
-        self.key
+    fn key(&self, _: u32) -> &[u8] {
+        std::slice::from_ref(&self.key)
     }
 
     fn visible(&self, screen: &vt100::Screen) -> Option<u32> {

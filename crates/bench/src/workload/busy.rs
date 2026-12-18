@@ -76,8 +76,8 @@ impl Run for Animation {
         Ok(())
     }
 
-    fn key(&self, _: u32) -> u8 {
-        b'x'
+    fn key(&self, _: u32) -> &[u8] {
+        b"x"
     }
 
     fn visible(&self, screen: &vt100::Screen) -> Option<u32> {

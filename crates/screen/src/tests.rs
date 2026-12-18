@@ -44,6 +44,43 @@ fn delta_reverts_a_change_from_an_unacknowledged_frame() {
 }
 
 #[test]
+fn scrolling_from_an_acked_view_preserves_status_lines_and_attributes() {
+    let mut t = Terminal::new(size());
+    let mut r = Replica::default();
+    let mut display = Parser::default();
+    // Application margins are not part of a formatted replica snapshot.
+    t.process(b"\x1b[3;21r");
+    for (top, shift) in [(9, ""), (10, "\x1b[1S"), (12, "\x1b[3S"), (7, "\x1b[2T")] {
+        for row in 1..24 {
+            t.process(
+                format!(
+                    "\x1b[{row};1H\x1b[3{}m{:02} {}\x1b[m",
+                    (row + top) % 7,
+                    row + top,
+                    "界λ".repeat(20)
+                )
+                .as_bytes(),
+            );
+        }
+        t.process(format!("\x1b[24;1H\x1b[7mstatus {top}\x1b[K\x1b[m").as_bytes());
+        let f = t.frame(false).unwrap();
+        if top != 9 {
+            assert_eq!(f.base, 1);
+            assert!(f.bytes().unwrap().starts_with(shift.as_bytes()));
+        }
+        if top == 10 {
+            continue;
+        }
+        display.process(render(&mut r, f).as_bytes());
+        t.acknowledge(1);
+        assert_eq!(
+            display.screen().state_formatted(),
+            t.parser.screen().state_formatted()
+        );
+    }
+}
+
+#[test]
 fn missing_base_requires_keyframe() {
     let mut t = Terminal::new(size());
     let mut r = Replica::default();
@@ -150,6 +187,10 @@ fn terminal_queries_are_answered_and_clipboard_is_not_forwarded() {
     assert!(t.process(b"hello\x1b[").is_empty());
     assert_eq!(t.process(b"6n"), b"\x1b[1;6R");
     t.process(b"\x1b]52;c;Zm9v\x07");
-    let data = t.frame(true).unwrap().unpack().unwrap();
-    assert!(!String::from_utf8(data).unwrap().contains("Zm9v"));
+    let frame = t.frame(true).unwrap();
+    assert!(
+        !str::from_utf8(frame.bytes().unwrap())
+            .unwrap()
+            .contains("Zm9v")
+    );
 }

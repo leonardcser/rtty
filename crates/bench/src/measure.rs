@@ -24,6 +24,11 @@ pub struct Timing {
     pub times: Vec<f64>,
     /// The latest any key was sent, compared with its schedule
     slip: f64,
+    views: usize,
+    trailing: usize,
+    gap: f64,
+    incomplete: f64,
+    background: Option<(u32, u32)>,
 }
 
 impl fmt::Display for Timing {
@@ -33,9 +38,19 @@ impl fmt::Display for Timing {
         let [p50, p95, max] = [50, 95, 100].map(|p| percentile(&sorted, p));
         write!(
             f,
-            "p50 {p50:.1} ms, p95 {p95:.1} ms, max {max:.1} ms, ready in {:.0} ms, keys sent up to {:.1} ms late",
-            self.ready, self.slip
-        )
+            "p50 {p50:.1} ms, p95 {p95:.1} ms, max {max:.1} ms, ready in {:.0} ms, keys sent up to {:.1} ms late, {} views, longest gap {:.1} ms, incomplete {:.1} ms",
+            self.ready, self.slip, self.views, self.gap, self.incomplete
+        )?;
+        write!(
+            f,
+            ", caught up in {:.1} ms, {} intermediate views after last key",
+            self.times.last().unwrap(),
+            self.trailing
+        )?;
+        if let Some((seen, total)) = self.background {
+            write!(f, ", {seen}/{total} background updates")?;
+        }
+        Ok(())
     }
 }
 
@@ -44,8 +59,30 @@ fn percentile(sorted: &[f64], p: usize) -> f64 {
     sorted[(sorted.len() * p).div_ceil(100) - 1]
 }
 
+// A synchronized redraw is not visible until its closing sequence arrives.
+#[derive(Default)]
+struct SyncOutput(bool);
+impl vt100::Callbacks for SyncOutput {
+    fn unhandled_csi(
+        &mut self,
+        _: &mut vt100::Screen,
+        first: Option<u8>,
+        second: Option<u8>,
+        params: &[&[u16]],
+        op: char,
+    ) {
+        if first == Some(b'?')
+            && second.is_none()
+            && params.iter().any(|p| *p == [2026])
+            && matches!(op, 'h' | 'l')
+        {
+            self.0 = op == 'h';
+        }
+    }
+}
+
 struct Terminal {
-    screen: vt100::Parser,
+    screen: vt100::Parser<SyncOutput>,
     output: mpsc::Receiver<Vec<u8>>,
     input: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -71,7 +108,12 @@ impl Terminal {
             }
         });
         Ok(Self {
-            screen: vt100::Parser::new(ROWS.try_into()?, COLS.try_into()?, 0),
+            screen: vt100::Parser::new_with_callbacks(
+                ROWS.try_into()?,
+                COLS.try_into()?,
+                0,
+                SyncOutput::default(),
+            ),
             output,
             input: pair.master.take_writer()?,
             child,
@@ -104,14 +146,18 @@ impl Terminal {
                 Some(at) => {
                     let settled = at + Duration::from_millis(500);
                     if now >= settled {
-                        return Ok(at);
+                        if !self.screen.callbacks().0 {
+                            return Ok(at);
+                        }
+                        deadline
+                    } else {
+                        settled.min(deadline)
                     }
-                    settled.min(deadline)
                 }
                 None => deadline,
             };
             ensure!(now < deadline, "initial position did not settle");
-            if self.update(next)? {
+            if self.update(next)? && !self.screen.callbacks().0 {
                 if workload.visible(self.screen.screen()) == Some(0) {
                     first.get_or_insert_with(Instant::now);
                 } else {
@@ -153,11 +199,24 @@ pub fn run(cmd: CommandBuilder, workload: &dyn Run, keys: u32, rate: u32) -> Res
     let mut terminal = Terminal::open(cmd)?;
     let ready = terminal.ready(workload, launch + PATIENCE)?;
 
+    // A router can change the link relative to the first input, not login.
+    if let Some(path) = std::env::var_os("RTTY_BENCH_START") {
+        std::fs::File::create_new(path)?;
+    }
     let period = Duration::from_secs(1) / rate;
     let start = Instant::now();
     let deadline = start + period * keys + PATIENCE;
     let mut sent = Vec::new();
     let mut times = Vec::new();
+    let mut views = 0;
+    let mut trailing = 0;
+    let mut last = start;
+    let mut gap = 0_f64;
+    let mut incomplete = 0_f64;
+    let mut torn_since = None;
+    let initial = workload.background(terminal.screen.screen());
+    let mut newest = initial;
+    let mut seen = 0;
     while times.len() < keys as usize {
         let n = sent.len() as u32;
         let due = if n < keys {
@@ -168,7 +227,7 @@ pub fn run(cmd: CommandBuilder, workload: &dyn Run, keys: u32, rate: u32) -> Res
         let now = Instant::now();
         if n < keys && now >= due {
             sent.push(now);
-            terminal.input.write_all(&[workload.key(n)])?;
+            terminal.input.write_all(workload.key(n))?;
             continue;
         }
         ensure!(
@@ -176,15 +235,34 @@ pub fn run(cmd: CommandBuilder, workload: &dyn Run, keys: u32, rate: u32) -> Res
             "only {} of {keys} keys visible",
             times.len()
         );
-        if !terminal.update(due)? {
+        if !terminal.update(due)? || terminal.screen.callbacks().0 {
             continue;
         }
-        // Several keys can become visible in one update.
-        if let Some(visible) = workload.visible(terminal.screen.screen())
-            && visible <= n
-            && visible as usize > times.len()
+        let now = Instant::now();
+        if let Some(tick) = workload.background(terminal.screen.screen())
+            && Some(tick) > newest
         {
-            let now = Instant::now();
+            newest = Some(tick);
+            seen += 1;
+        }
+        let Some(visible) = workload
+            .visible(terminal.screen.screen())
+            .filter(|&v| v <= n && v as usize >= times.len())
+        else {
+            torn_since.get_or_insert(now);
+            continue;
+        };
+        if let Some(at) = torn_since.take() {
+            incomplete += ms(at, now);
+        }
+        // Several keys can become visible in one update.
+        if visible as usize > times.len() {
+            views += 1;
+            if n == keys && visible < keys {
+                trailing += 1;
+            }
+            gap = gap.max(ms(last, now));
+            last = now;
             times.extend(
                 sent[times.len()..visible as usize]
                     .iter()
@@ -203,6 +281,13 @@ pub fn run(cmd: CommandBuilder, workload: &dyn Run, keys: u32, rate: u32) -> Res
         ready: ms(launch, ready),
         times,
         slip,
+        views,
+        trailing,
+        gap,
+        incomplete,
+        background: initial
+            .zip(newest)
+            .map(|(first, last)| (seen, last - first)),
     })
 }
 
@@ -216,8 +301,8 @@ mod tests {
         fn serve(&self) -> Result<()> {
             unreachable!()
         }
-        fn key(&self, _: u32) -> u8 {
-            b'x'
+        fn key(&self, _: u32) -> &[u8] {
+            b"x"
         }
         fn visible(&self, screen: &vt100::Screen) -> Option<u32> {
             let count = screen.contents().strip_prefix('>')?.len();
@@ -237,8 +322,39 @@ mod tests {
         ]);
         let run = run(cmd, &Held, 3, 20).unwrap();
         assert_eq!(run.times.len(), 3);
+        assert_eq!(run.views, 1);
+        assert_eq!(run.trailing, 0);
         assert!(run.times[0] >= 100. && run.times[0] > run.times[1] + 25.);
         assert!(run.times[1] > run.times[2] + 25.);
+    }
+
+    #[test]
+    fn intermediate_views_after_release_exclude_the_final_position() {
+        let mut cmd = CommandBuilder::new("bash");
+        cmd.args([
+            "-c",
+            "stty raw -echo; printf '>'; read -rN3; printf x; sleep .08; printf xx; read -rN1",
+        ]);
+        let run = run(cmd, &Held, 3, 20).unwrap();
+        assert_eq!(run.views, 2);
+        assert_eq!(run.trailing, 1);
+        assert!(run.times[2] >= 70.);
+    }
+
+    #[test]
+    fn a_synchronized_edit_is_hidden_until_the_end_marker() {
+        let mut screen = vt100::Parser::new_with_callbacks(
+            ROWS.try_into().unwrap(),
+            COLS.try_into().unwrap(),
+            0,
+            SyncOutput::default(),
+        );
+        screen.process(b"\x1b[?2026$p");
+        assert!(!screen.callbacks().0);
+        screen.process(b"\x1b[?2026h>x\x1b[?20");
+        assert!(screen.callbacks().0);
+        screen.process(b"26l");
+        assert!(!screen.callbacks().0);
     }
 
     #[test]

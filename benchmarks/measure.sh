@@ -10,6 +10,6 @@ shift 3
 
 podman build --quiet --tag rtty-benchmarks "$here" >/dev/null
 exec podman run --rm --network none --cap-add NET_ADMIN,SYS_ADMIN \
-    --sysctl net.ipv4.ip_forward=1 --volume "$build:/rtty:ro" \
+    --env "RATES=${RATES:-}" --sysctl net.ipv4.ip_forward=1 --volume "$build:/rtty:ro" \
     rtty-benchmarks "${network[@]}" \
     rtty-bench --host server --log /dev/stderr "$@"

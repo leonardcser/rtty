@@ -4,6 +4,11 @@ How long does a key take to show its effect? `rtty-bench` opens a client in a
 100x30 terminal, presses keys at a fixed rate and times each one until the
 result is fully on screen.
 
+See the [alternate-screen study](screen.md) for the screen-mode comparison,
+including LazyGit, htop and the simulated coding agent. The follow-up
+[scheduling study](adaptive.md) measures catch-up and smoothness as the link
+changes. Both are separate from the native-mode sweep below.
+
 ## Run it
 
 You need Linux, Podman and a release build:
@@ -20,6 +25,10 @@ benchmarks/measure.sh 128kbit 75 0 --workload scroll --keys 90 --rate 30 --clien
 # Bursts of lost packets on the uplink only, 2.5 packets per burst on average
 benchmarks/measure.sh 20 50 burst --workload scroll --keys 90 --rate 30 --clients rtty
 
+# After 1 s of keys drop to 128 kbit/s, then recover 2 s later
+RATES='1:128 2:10000' benchmarks/measure.sh 10 75 0 --clients rtty-screen \
+    --workload mixed --keys 120 --rate 24
+
 # Everything in summary.csv, about 50 minutes on a quiet machine
 benchmarks/sweep.sh
 # To resume an interrupted sweep with the same build: benchmarks/sweep.sh raw.csv
@@ -27,6 +36,10 @@ benchmarks/sweep.sh
 # The plot in the main README
 typst compile --ppi 144 benchmarks/plot.typ benchmarks/plot.png
 ```
+
+`RATES` takes space-separated `seconds:kbit` steps with one client per run.
+The first delay starts just before the first key. Each subsequent delay starts
+at the previous rate change. Keep the schedule within the input burst.
 
 Without a network, to compare two builds or look for regressions:
 
@@ -45,9 +58,21 @@ To use a real network, put `rtty-bench` and `rtty` in the server's `PATH` and ad
 | `scroll` | Scroll highlighted source code in Neovim, line by line | 30 per s  |
 | `page`   | The same, page by page                                 | 30 per s  |
 | `busy`   | Press keys while the whole screen redraws at 60 Hz     | 8 per s   |
+| `files`  | Select the next changed file in LazyGit                | 14 per s  |
+| `diff`   | Scroll a LazyGit diff two lines at a time              | 24 per s  |
+| `htop`   | Move the selection through fixture processes           | 16 per s  |
+| `agent`  | Review patches while simulated tool output streams     | 12 per s  |
+| `repaint` | Same as `agent`, with full redraws instead of edits   | 12 per s  |
+| `panels` | Replace a 26-row numeric dashboard on every key       | 24 per s  |
+| `mixed`  | Alternate grid updates and selection moves in blocks of 16 | 24 per s |
 
-Each workload is one file in
-[`crates/bench/src/workload`](../crates/bench/src/workload). It says what to run,
+These rates describe the studies. Pass `--rate` explicitly (default 8).
+`htop` supports up to 96 keys, `files` and `diff` up to 256. The image pins
+LazyGit and Neovim. The coding agent is a synthetic alternate-screen UI, not
+a model benchmark. Its tool output advances at 20 Hz.
+
+Workloads are grouped by application in
+[`crates/bench/src/workload`](../crates/bench/src/workload). Each specifies what to run,
 which keys to press and how to read progress from the screen. To add one,
 implement `Run` and list it in `Workload`.
 
@@ -65,7 +90,15 @@ implement `Run` and list it in `Workload`.
   predicted character counts as visible.
 - **Time:** runs until the terminal has received the complete result. It does
   not include drawing pixels. If several keys take effect in one update, each is
-  timed from its own press.
+  timed from its own press. While synchronized output is open, no new position
+  counts as visible. `views` counts distinct advances, not keys. `longest gap`
+  includes the delay to first progress. Catch-up is the last key's latency.
+  Intermediate views count advances after that key, excluding its final result.
+  Even an empty network queue can have several such updates in flight.
+  `incomplete` is time spent observing
+  missing, impossible or regressing progress markers at PTY read boundaries,
+  not a pixel-level flicker measurement. For the agent, background counts are
+  distinct advances versus the change in tool sequence number during navigation.
 - **Sweep:** four rounds with the client order rotated. Percentiles pool all
   keys. A run is repeated if other work used more than 30% of the CPU.
 

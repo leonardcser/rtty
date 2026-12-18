@@ -6,7 +6,7 @@ ARG NEOVIM=v0.13.0
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     autoconf automake build-essential ca-certificates curl ethtool git \
-    iproute2 libssl-dev mosh nftables zlib1g-dev
+    htop iproute2 libssl-dev mosh nftables zlib1g-dev
 
 # Installed over the distribution's client, so Mosh and RTTY log in with it too.
 RUN git clone --depth 1 --branch "$OPENSSH" \
@@ -19,6 +19,11 @@ RUN git clone --depth 1 --branch "$OPENSSH" \
 RUN curl -fsSL "https://github.com/neovim/neovim/releases/download/$NEOVIM/nvim-linux-x86_64.tar.gz" \
         | tar xz -C /opt \
     && ln -s /opt/nvim-linux-x86_64/bin/nvim /usr/bin/nvim
+
+ARG LAZYGIT=0.68.0
+RUN curl -fsSL "https://github.com/jesseduffield/lazygit/releases/download/v${LAZYGIT}/lazygit_${LAZYGIT}_linux_x86_64.tar.gz" -o /tmp/lazygit.tar.gz \
+    && echo 'a6d8b2b1e193f5a51cd69d7f33009d38842e57740a38099deb0a2865cd7c58a4  /tmp/lazygit.tar.gz' | sha256sum -c - \
+    && tar -xzf /tmp/lazygit.tar.gz -C /usr/bin lazygit && rm /tmp/lazygit.tar.gz
 
 # The release build is mounted at run time.
 RUN ln -s /rtty/rtty /rtty/rtty-bench /usr/bin/

@@ -4,7 +4,7 @@ use quinn::{
     Connection,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
-use rtty_protocol::NativeCodec;
+use rtty_protocol::Codec;
 use rustls::{
     crypto::{CryptoProvider, aws_lc_rs},
     pki_types::{CertificateDer, PrivatePkcs8KeyDer},
@@ -12,12 +12,14 @@ use rustls::{
 use std::sync::Arc;
 
 pub const NAME: &str = "rtty.invalid";
+const SCREEN_ZSTD: &[u8] = b"rtty/1-zstd-recovery-screen";
 const RECOVERY: &[u8] = b"rtty/1-zstd-recovery";
 const ZSTD: &[u8] = b"rtty/1-zstd";
 const LZ4: &[u8] = b"rtty/1-lz4";
 
 fn protocols() -> Vec<Vec<u8>> {
     vec![
+        SCREEN_ZSTD.to_vec(),
         RECOVERY.to_vec(),
         ZSTD.to_vec(),
         LZ4.to_vec(),
@@ -27,17 +29,20 @@ fn protocols() -> Vec<Vec<u8>> {
 
 /// Older native clients may interpret any datagram as a screen frame.
 /// Only send recovery copies if the peer explicitly negotiated them.
-pub fn negotiated(conn: &Connection, native: bool) -> (NativeCodec, bool) {
+pub fn negotiated(conn: &Connection, native: bool) -> (Codec, bool) {
     let handshake = conn
         .handshake_data()
         .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
     let protocol = handshake.as_ref().and_then(|data| data.protocol.as_deref());
     let codec = match protocol {
-        Some(RECOVERY | ZSTD) if native => NativeCodec::Zstd,
-        Some(LZ4) if native => NativeCodec::Lz4,
-        _ => NativeCodec::Raw,
+        Some(SCREEN_ZSTD) => Codec::Zstd,
+        // All earlier screen protocols use LZ4, even with raw native output.
+        _ if !native => Codec::Lz4,
+        Some(RECOVERY | ZSTD) => Codec::Zstd,
+        Some(LZ4) => Codec::Lz4,
+        _ => Codec::Raw,
     };
-    (codec, protocol == Some(RECOVERY))
+    (codec, matches!(protocol, Some(SCREEN_ZSTD | RECOVERY)))
 }
 
 pub fn provider(require_pq: bool) -> Arc<CryptoProvider> {

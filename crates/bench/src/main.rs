@@ -39,6 +39,10 @@ fn main() -> Result<()> {
     if args.serve {
         return workload.serve();
     }
+    ensure!(
+        args.clients.len() == 1 || std::env::var_os("RTTY_BENCH_START").is_none(),
+        "scheduled network changes require a single client"
+    );
     let mut log = args.log.as_ref().map(File::create).transpose()?;
     let mut failed = false;
     for client in &args.clients {
