@@ -16,7 +16,6 @@ struct Schedule {
     next: Instant,
     dirty: bool,
     full: bool,
-    repair: Option<(u64, Instant)>,
     sync_deadline: Option<Instant>,
     batch: Option<Instant>,
 }
@@ -29,7 +28,6 @@ impl Schedule {
             next: Instant::now(),
             dirty: true,
             full: true,
-            repair: None,
             sync_deadline: None,
             batch: None,
         }
@@ -62,7 +60,7 @@ impl Schedule {
                 self.delivery.deadline(due)
             })
         } else {
-            self.repair.map(|(_, at)| at)
+            self.delivery.idle_repair()
         }
     }
     fn sent(&mut self, id: u64, unreliable: bool, delay: Duration, now: Instant) {
@@ -78,14 +76,7 @@ impl Schedule {
         self.batch = None;
         self.dirty = false;
         self.full = false;
-        self.delivery.sent(id, now, delay);
-        self.repair = unreliable.then_some((id, now + delay));
-    }
-    fn ack(&mut self, id: u64) {
-        self.delivery.ack(id, Instant::now());
-        if self.repair.is_some_and(|(last, _)| last == id) {
-            self.repair = None;
-        }
+        self.delivery.sent(id, unreliable, delay, now);
     }
 }
 
@@ -113,7 +104,10 @@ pub async fn run(
                         awaiting_response = bytes.len() <= 32;
                         input(&pty,bytes).await?;
                     }
-                    Event::Ack(id) => {clock.ack(id); term.acknowledge(id);}
+                    Event::Ack(id) => {
+                        clock.delivery.ack(id, Instant::now());
+                        term.acknowledge(id);
+                    }
                     Event::Resize(size) => {
                         pty.resize(size)?;
                         term.resize(size);
@@ -217,9 +211,9 @@ mod tests {
     fn only_latest_ack_cancels_idle_repair() {
         let mut c = Schedule::new(60);
         c.sent(5, true, Duration::from_millis(80), c.next);
-        c.ack(4);
+        c.delivery.ack(4, c.next);
         assert!(c.deadline().is_some());
-        c.ack(5);
+        c.delivery.ack(5, c.next);
         assert!(c.deadline().is_none());
     }
     #[test]

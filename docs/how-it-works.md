@@ -11,6 +11,8 @@ secret. When your network changes, the same QUIC connection continues from your
 new address. Output that was in flight is sent again, so none is lost.
 
 This shows native mode. Screen mode sends screen changes instead of every byte.
+In both modes, keyboard input travels independently of terminal writes. A slow
+local repaint can delay what you see, but not the next key you send.
 
 ![RTTY: SSH shares a one-time secret, then QUIC carries every byte and survives a network change](diagrams/rtty.png)
 

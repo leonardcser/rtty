@@ -144,85 +144,84 @@ pub async fn interact(client: Client, args: &Args) -> Result<u32> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let guard = Raw::enter(mode)?;
     let mut keys = keyboard();
-    let mut next = async || -> Result<Event> {
-        tokio::select! {
-            _ = resize.recv() => Ok(Event::Resize(size()?)),
-            data = keys.recv() => {
-                let data = data.context("keyboard closed")??;
-                if data.is_empty() || data == [0x1d] {
-                    Ok(Event::Disconnect)
-                } else {
-                    Ok(Event::Input(data))
+    let (mut input, replies) = client.split();
+    let (mut tell, prediction) = if args.predict {
+        let (tx, rx) = mpsc::channel(64);
+        (Some(tx), Some((Predictor::new(size()?), rx)))
+    } else {
+        (None, None)
+    };
+    let (feedback, mut updates) = mpsc::channel(1);
+    // A terminal that stops reading must not block the keyboard.
+    let mut writer = tokio::task::spawn_blocking(move || {
+        let mut counters = Counters::default();
+        let result = Handle::current().block_on(async {
+            match mode {
+                Display::Native => write(replies, prediction, &mut counters.bytes).await,
+                Display::Screen => screen(replies, feedback, &mut counters).await,
+            }
+        });
+        (result, counters)
+    });
+    let forward = async {
+        loop {
+            let event = tokio::select! {
+                _ = resize.recv() => Event::Resize(size()?),
+                Some(event) = updates.recv(), if matches!(mode, Display::Screen) => {
+                    // The server can close before the final repaint finishes.
+                    // Let the reader deliver buffered Exit or the connection error.
+                    let _ = input.send(event).await;
+                    continue;
                 }
+                data = keys.recv() => {
+                    let data = data.context("keyboard closed")??;
+                    if data.is_empty() || data == [0x1d] {
+                        Event::Disconnect
+                    } else {
+                        Event::Input(data)
+                    }
+                }
+            };
+            let done = matches!(event, Event::Disconnect);
+            let echo = match &event {
+                Event::Input(bytes) if tell.is_some() => Some(Local::Input {
+                    bytes: bytes.clone(),
+                    rtt: input.rtt(),
+                }),
+                Event::Resize(size) if tell.is_some() => Some(Local::Resize(*size)),
+                _ => None,
+            };
+            input.send(event).await?;
+            // Never block the keyboard. After a missed event the shadow
+            // screen cannot safely predict, so close its input channel.
+            if let (Some(tx), Some(echo)) = (&tell, echo)
+                && tx.try_send(echo).is_err()
+            {
+                tell = None;
+            }
+            if done {
+                return anyhow::Ok(0);
             }
         }
     };
-    let stop = async {
+    let local = async {
         tokio::select! {
-            _ = term.recv() => 143,
-            _ = interrupt.recv() => 130,
+            _ = term.recv() => Ok(143),
+            _ = interrupt.recv() => Ok(130),
+            result = forward => result,
         }
     };
-    let mut counters = Counters::default();
-    let code = match mode {
-        Display::Native => {
-            let (mut input, replies) = client.into_native();
-            let (mut tell, prediction) = if args.predict {
-                let (tx, rx) = mpsc::channel(64);
-                (Some(tx), Some((Predictor::new(size()?), rx)))
-            } else {
-                (None, None)
-            };
-            // A terminal that stops reading must not block the keyboard.
-            let mut writer = tokio::task::spawn_blocking(move || {
-                let mut bytes = 0;
-                let result = write(replies, prediction, &mut bytes);
-                (Handle::current().block_on(result), bytes)
-            });
-            let forward = async {
-                loop {
-                    let event = next().await?;
-                    let done = matches!(event, Event::Disconnect);
-                    let echo = match &event {
-                        Event::Input(bytes) if tell.is_some() => Some(Local::Input {
-                            bytes: bytes.clone(),
-                            rtt: input.rtt(),
-                        }),
-                        Event::Resize(size) if tell.is_some() => Some(Local::Resize(*size)),
-                        _ => None,
-                    };
-                    input.send(event).await?;
-                    // Never block the keyboard. After a missed event the shadow
-                    // screen cannot safely predict, so close its input channel.
-                    if let (Some(tx), Some(echo)) = (&tell, echo)
-                        && tx.try_send(echo).is_err()
-                    {
-                        tell = None;
-                    }
-                    if done {
-                        return anyhow::Ok(0);
-                    }
-                }
-            };
-            let local = async {
-                tokio::select! { code = stop => Ok(code), result = forward => result }
-            };
-            let (code, bytes) = tokio::select! {
-                result = &mut writer => result?,
-                result = local => {
-                    // Closing QUIC wakes the reader. Join it before leaving raw mode.
-                    drop(input);
-                    (result, writer.await?.1)
-                }
-            };
-            counters.bytes = bytes;
-            code?
+    let (code, counters) = tokio::select! {
+        result = &mut writer => result?,
+        result = local => {
+            // Wake both the QUIC reader and a writer waiting to send feedback.
+            // Join before leaving raw mode.
+            drop(updates);
+            drop(input);
+            (result, writer.await?.1)
         }
-        Display::Screen => tokio::select! {
-            code = stop => code,
-            result = screen(client, next, &mut counters) => result?,
-        },
     };
+    let code = code?;
     drop(guard);
     if args.stats {
         counters.print();
@@ -247,38 +246,36 @@ impl Counters {
 }
 
 async fn screen(
-    mut client: Client,
-    mut next: impl AsyncFnMut() -> Result<Event>,
+    mut replies: Replies,
+    feedback: mpsc::Sender<Event>,
     counters: &mut Counters,
 ) -> Result<u32> {
     let mut replica = Replica::default();
     let mut resync = false;
     loop {
-        let event = tokio::select! {
-            event = next() => event?,
-            message = client.recv() => match message? {
-                Reply::Exit(code) => return Ok(code),
-                Reply::Frame(frame) => {
-                    let id = frame.id;
-                    match replica.apply(frame)? {
-                        Update::Render(text) => {
-                            counters.bytes += repaint(&text)?;
-                            counters.frames += 1;
-                            resync = false;
-                            Event::Ack(id)
-                        }
-                        Update::Stale => { counters.stale += 1; continue; }
-                        Update::NeedSnapshot if !resync => { resync = true; Event::Resync }
-                        Update::NeedSnapshot => continue,
-                    }
-                }
-                _ => anyhow::bail!("unexpected native bytes"),
-            }
+        let frame = match replies.recv().await? {
+            Reply::Exit(code) => return Ok(code),
+            Reply::Frame(frame) => frame,
+            _ => anyhow::bail!("unexpected native bytes"),
         };
-        let done = matches!(event, Event::Disconnect);
-        client.send(event).await?;
-        if done {
-            return Ok(0);
-        }
+        let id = frame.id;
+        let event = match replica.apply(frame)? {
+            Update::Render(text) => {
+                counters.bytes += repaint(&text)?;
+                counters.frames += 1;
+                resync = false;
+                Event::Ack(id)
+            }
+            Update::Stale => {
+                counters.stale += 1;
+                continue;
+            }
+            Update::NeedSnapshot if !resync => {
+                resync = true;
+                Event::Resync
+            }
+            Update::NeedSnapshot => continue,
+        };
+        feedback.send(event).await.context("input closed")?;
     }
 }

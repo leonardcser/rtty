@@ -126,18 +126,28 @@ pub async fn read_ticket(input: &mut (impl AsyncRead + Unpin)) -> Result<Ticket>
 pub struct Client {
     input: ClientInput,
     replies: Replies,
-    screen: bool,
 }
 
 pub struct Replies {
     rx: mpsc::Receiver<Result<Reply>>,
     decoder: Decoder,
+    // In native mode delivery owns the datagram queue.
+    screen: Option<Connection>,
 }
 
 impl Replies {
     /// Safe to cancel: a reply is either returned or left in the queue.
     pub async fn recv(&mut self) -> Result<Reply> {
-        let reply = self.rx.recv().await.context("reply stream closed")??;
+        let reliable = async { self.rx.recv().await.context("reply stream closed")? };
+        let reply = if let Some(conn) = &self.screen {
+            tokio::select! {
+                message = reliable => message?,
+                // Drain buffered reliable output, including Exit, after QUIC closes.
+                Ok(packet) = conn.read_datagram() => Reply::Frame(decode(&packet)?),
+            }
+        } else {
+            reliable.await?
+        };
         self.decoder.decode(reply)
     }
 }
@@ -249,15 +259,15 @@ impl Client {
                 idle,
             ));
             Ok(Self {
-                screen: !native,
+                replies: Replies {
+                    rx: replies,
+                    decoder,
+                    screen: (!native).then(|| conn.clone()),
+                },
                 input: ClientInput {
                     _endpoint: endpoint,
                     send: Sender::new(send, recovery.then(|| conn.clone())),
                     conn,
-                },
-                replies: Replies {
-                    rx: replies,
-                    decoder,
                 },
             })
         })
@@ -265,8 +275,8 @@ impl Client {
         .context("QUIC session authentication timed out")?
     }
 
-    /// Separate native output from the keyboard so they cannot block each other.
-    pub fn into_native(self) -> (ClientInput, Replies) {
+    /// Separate terminal output from the keyboard so they cannot block each other.
+    pub fn split(self) -> (ClientInput, Replies) {
         (self.input, self.replies)
     }
 
@@ -275,15 +285,7 @@ impl Client {
     }
 
     pub async fn recv(&mut self) -> Result<Reply> {
-        tokio::select! {
-            reply = self.replies.recv() => reply,
-            // A closed connection may still have reliable output, including
-            // Exit, buffered in the reader. Drain it before reporting EOF.
-            // In native mode delivery owns the datagram queue.
-            Ok(packet) = self.input.conn.read_datagram(), if self.screen => {
-                self.replies.decoder.decode(Reply::Frame(decode(&packet)?))
-            }
-        }
+        self.replies.recv().await
     }
 }
 

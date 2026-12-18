@@ -52,7 +52,7 @@ async fn legacy_servers_use_their_negotiated_codec_without_recovery() {
         ticket.certificate = cert;
         let (client, accepted) =
             tokio::join!(Client::connect(ticket, native_options()), server.accept());
-        let (_input, mut replies) = client.unwrap().into_native();
+        let (_input, mut replies) = client.unwrap().split();
         let (mut server, _) = accepted.unwrap();
         assert_eq!(
             security::negotiated(&server.output.conn, true),

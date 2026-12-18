@@ -10,6 +10,30 @@ use std::{
 
 #[test]
 fn native_forwards_keys_while_terminal_is_full() -> Result<()> {
+    let output = blocked_terminal("native", "dd if=/dev/zero bs=16384 count=64 2>/dev/null &")?;
+    ensure!(
+        output.iter().take_while(|&&b| b == 0).count() == 1024 * 1024,
+        "incomplete terminal output"
+    );
+    ensure!(
+        output[1024 * 1024..].starts_with(b"END"),
+        "missing final marker"
+    );
+    Ok(())
+}
+
+#[test]
+fn screen_forwards_keys_during_a_blocked_repaint() -> Result<()> {
+    // One synchronized repaint larger than the local PTY's output buffer.
+    let output = blocked_terminal("screen", r"printf '\033[?2026h%050000d\033[?2026l' 0")?;
+    ensure!(
+        output.windows(3).any(|chunk| chunk == b"END"),
+        "missing final marker"
+    );
+    Ok(())
+}
+
+fn blocked_terminal(mode: &str, fill: &str) -> Result<Vec<u8>> {
     let timeout = Duration::from_secs(5);
     let listener = UdpSocket::bind("127.0.0.1:0")?;
     listener.set_read_timeout(Some(timeout))?;
@@ -18,24 +42,32 @@ fn native_forwards_keys_while_terminal_is_full() -> Result<()> {
     // until we resume reading the master.
     command.args([
         "--local",
+        "--mode",
+        mode,
         "--",
         "bash",
         "-c",
-        r#"
+        &format!(
+            r#"
         set -e
         stty raw -echo
         exec 3>/dev/udp/127.0.0.1/$1
-        dd if=/dev/zero bs=16384 count=64 2>/dev/null &
+        {fill}
         read -r -n 1 key
         printf '%s' "$key" >&3
         wait
-        printf E
+        printf END
         exit 7
-    "#,
+    "#
+        ),
         "test",
         &listener.local_addr()?.port().to_string(),
     ]);
-    let pair = native_pty_system().openpty(PtySize::default())?;
+    let pair = native_pty_system().openpty(PtySize {
+        cols: 256,
+        rows: 220,
+        ..PtySize::default()
+    })?;
     let mut reader = pair.master.try_clone_reader()?;
     let mut input = pair.master.take_writer()?;
     let mut child = pair.slave.spawn_command(command)?;
@@ -49,16 +81,22 @@ fn native_forwards_keys_while_terminal_is_full() -> Result<()> {
             }
         }
     });
+    let mut output = Vec::new();
     let result = (|| -> Result<()> {
-        let mut output = rx.recv_timeout(timeout)?;
-        ensure!(output.starts_with(&[0]), "expected binary terminal output");
+        let marker = if mode == "native" { 0 } else { b'0' };
+        while !output.windows(32).any(|chunk| chunk == [marker; 32]) {
+            output.extend(rx.recv_timeout(timeout)?);
+        }
         thread::sleep(Duration::from_millis(150));
         let start = Instant::now();
         input.write_all(b"x")?;
         let mut key = [0];
         listener.recv_from(&mut key)?;
         ensure!(key == *b"x", "wrong key");
-        eprintln!("key delivery with blocked output: {:?}", start.elapsed());
+        eprintln!(
+            "{mode} key delivery with blocked output: {:?}",
+            start.elapsed()
+        );
         loop {
             match rx.recv_timeout(timeout) {
                 Ok(chunk) => output.extend(chunk),
@@ -66,14 +104,6 @@ fn native_forwards_keys_while_terminal_is_full() -> Result<()> {
                 Err(e) => return Err(e.into()),
             }
         }
-        ensure!(
-            output.iter().take_while(|&&b| b == 0).count() == 1024 * 1024,
-            "incomplete terminal output"
-        );
-        ensure!(
-            output.get(1024 * 1024) == Some(&b'E'),
-            "missing final marker"
-        );
         Ok(())
     })();
     if result.is_err() {
@@ -85,5 +115,5 @@ fn native_forwards_keys_while_terminal_is_full() -> Result<()> {
     let status = child.wait()?;
     result?;
     assert_eq!(status.exit_code(), 7);
-    Ok(())
+    Ok(output)
 }

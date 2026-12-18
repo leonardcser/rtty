@@ -6,6 +6,7 @@ struct Pending {
     sent: Instant,
     retry: Instant,
     first: bool,
+    unreliable: bool,
 }
 
 /// Measure the whole trip through the client repaint, not just QUIC delivery.
@@ -17,7 +18,7 @@ pub(super) struct Delivery {
 }
 
 impl Delivery {
-    pub fn sent(&mut self, id: u64, now: Instant, retry: Duration) {
+    pub fn sent(&mut self, id: u64, unreliable: bool, delay: Duration, now: Instant) {
         // Expiring the wait doesn't mean the queue drained. Keep timing
         // late replies, but start afresh after an idle gap.
         if self
@@ -34,7 +35,8 @@ impl Delivery {
         self.pending.push_back(Pending {
             id,
             sent: now,
-            retry: now + retry,
+            retry: now + delay,
+            unreliable,
             first: self.pending.is_empty(),
         });
     }
@@ -60,6 +62,11 @@ impl Delivery {
         };
     }
 
+    pub fn idle_repair(&self) -> Option<Instant> {
+        let last = self.pending.back()?;
+        last.unreliable.then_some(last.retry)
+    }
+
     pub fn deadline(&self, due: Instant) -> Instant {
         if self.late >= 2
             && let Some(last) = self.pending.back()
@@ -82,7 +89,7 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         let retry = Duration::from_millis(500);
         for id in 1..=5 {
-            d.sent(id, at(30 * id), retry);
+            d.sent(id, true, retry, at(30 * id));
         }
         d.ack(1, at(230));
         d.ack(2, at(261));
@@ -96,9 +103,9 @@ mod tests {
         assert_eq!(d.deadline(at(420)), at(650));
         d.ack(5, at(430));
         assert_eq!(d.deadline(at(430)), at(430));
-        d.sent(6, at(430), retry);
+        d.sent(6, true, retry, at(430));
         d.ack(6, at(730));
-        d.sent(7, at(740), retry);
+        d.sent(7, true, retry, at(740));
         assert_eq!(d.deadline(at(760)), at(760));
     }
 
@@ -109,13 +116,13 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         let retry = Duration::from_millis(200);
         for id in 1..=5 {
-            d.sent(id, at(10 * id), retry);
+            d.sent(id, true, retry, at(10 * id));
         }
         d.ack(1, at(80));
         d.ack(3, at(150));
         d.ack(4, at(180));
         assert_eq!(d.deadline(at(190)), at(250));
-        d.sent(6, at(250), retry);
+        d.sent(6, true, retry, at(250));
         d.ack(6, at(260));
         d.ack(5, at(265));
         assert_eq!(d.deadline(at(270)), at(270));
