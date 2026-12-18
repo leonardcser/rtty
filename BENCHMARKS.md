@@ -51,15 +51,68 @@ configuration. `nvim` scrolls one line (Ctrl-E), `nvim-page` one page (Ctrl-F).
 Lazygit needs Git and switches files with `j`, waiting for the diff content
 rather than the selection highlight. `lazygit-diff` scrolls the unstaged diff
 with `J`. Both support up to 256 actions. `less` scrolls one line with `j`.
-Tested with Neovim 0.12.6, Lazygit 0.57.0, Git 2.53 and less 668. Use the same
-app versions when comparing builds. Synthetic `--per-cell` is a stress test, not
-a model of typical scrolling.
+Tested with Neovim 0.12.6 and 0.13.0, Lazygit 0.57.0, Git 2.53 and less 668. Use
+the same app versions when comparing builds. Synthetic `--per-cell` is a stress
+test, not a model of typical scrolling.
 
-To reproduce the README comparison on Linux, put a copy of the current release
-`rtty-bench` next to each release `rtty` (revision `4c02334` and current). Run
-each workload in old, new, new, old order. Use the samples and rates above with
-`--targets native --rtt-ms 40 --mbps 2` for each. Omit the two link flags to
-measure plain loopback. The table reports the range of the two p50s.
+## Compare apps over SSH, Mosh and RTTY
+
+This is how the README table was measured. `--app` starts the app locally, so a
+wrapper sends it through each client to a `bench` SSH host. Both ends must share
+a filesystem, because the app reads local fixtures. Use a Linux container with
+its own network (`--network none --cap-add NET_ADMIN` in Podman) so that traffic
+shaping never touches the host.
+
+Inside it, run `sshd` on `127.0.0.2` with `rtty` and `mosh-server` on its
+`PATH`, and add it to `~/.ssh/config` as `bench`. Then shape the link: 40 ms round trip, and 2 Mbps from the server with a 100 ms
+queue.
+
+```sh
+ip link set lo mtu 1500
+ip link set lo gso_max_segs 1
+tc qdisc add dev lo root handle 1: htb default 20
+tc class add dev lo parent 1: classid 1:10 htb rate 2mbit burst 3000 cburst 3000
+tc class add dev lo parent 1: classid 1:20 htb rate 10gbit
+tc qdisc add dev lo parent 1:10 bfifo limit 25000
+tc qdisc add dev lo parent 1:20 netem delay 40ms limit 10000
+tc filter add dev lo parent 1: protocol ip u32 match ip src 127.0.0.2/32 flowid 1:10
+```
+
+Save this wrapper as `nvim`, `lazygit` and `less` in one directory:
+
+```bash
+#!/bin/bash
+app=$(basename "$0")
+{
+    printf 'cd %q\n' "$PWD"
+    export -p
+    printf 'exec %q ' "$(which -a "$app" | sed -n 2p)"
+    printf '%q ' "$@"
+} > "$HOME/remote.sh"
+case $(cat /tmp/client) in
+    ssh) exec ssh -tt bench bash "$HOME/remote.sh" ;;
+    mosh) exec mosh --predict=never --no-ssh-pty -- bench bash "$HOME/remote.sh" ;;
+    rtty) exec rtty bench -- bash "$HOME/remote.sh" ;;
+esac
+```
+
+Put that directory first on your `PATH`, choose a client and run an app with the
+samples and rates above:
+
+```sh
+echo rtty > /tmp/client   # or ssh, mosh
+PATH=/path/to/wrappers:$PATH "$bench" --app nvim-page --targets direct \
+    --samples 60 --fps 60
+```
+
+The table reports the range of p50s from two rounds with rotated client order,
+on a machine at least 80% idle before and after each round. Two more rounds were
+discarded because other jobs used the CPU. Versions: Neovim 0.13.0, Lazygit
+0.57.0, OpenSSH 10.2p1 and a local fork of Mosh 1.4.0 with prediction disabled.
+
+SSH ran with default settings. `ssh -C` was not measured and may do better on
+slow links. At 60 pages/s, Neovim sends more than 2 Mbps before compression, so
+plain SSH falls further behind with every page.
 
 ## Input with a blocked terminal
 
@@ -87,17 +140,6 @@ arrives before reading resumes, then verifies the output and exit code.
 The runner observes a 100x30 PTY, not the display. Several updates can arrive in
 one read, so missing markers do not necessarily mean lost data.
 
-## Earlier loopback results (before Zstd)
-
-Linux loopback, three rotated rounds, 100 keys per phase, 120 frames at 60 Hz
-with `--burst`. Mosh was a local fork with prediction disabled.
-
-| Client | Loaded key p99 (ms) | Worst loaded key (ms) | Burst markers seen | Catch-up (ms) |
-| ------ | ------------------: | --------------------: | -----------------: | ------------: |
-| Native |           4.27-8.55 |                 16.74 |            119-120 |         17-24 |
-| Screen |         12.42-21.85 |                 30.26 |            119-120 |         18-22 |
-| Mosh   |         25.12-27.52 |                 33.82 |              93-96 |         27-40 |
-
 ## Simulate a slow link (Linux, RTTY only)
 
 ```sh
@@ -110,14 +152,15 @@ Per-cell RGB generates about 45 Mbps at 60 Hz before compression. Remove
 to observe recovery. FPS covers the whole clip, from the trigger to the final
 marker.
 
-With the same two builds and order as the app tests, replace the target, sample
-and round options above with `--targets native --samples 16 --rounds 1`. Ranges
-below cover both runs, not a confidence interval.
+Results with `--targets native --samples 16 --rounds 1`, as the range of two
+runs:
 
-| Workload     | Metric             |          LZ4 |         Zstd |
-| ------------ | ------------------ | -----------: | -----------: |
-| RGB per row  | Loaded key p50     | 43.7-43.8 ms | 43.9-44.3 ms |
-| RGB per cell | Loaded key p50     | 85.9-87.8 ms | 44.5-48.7 ms |
-| RGB per cell | Keys over 100 ms   |         6/32 |         0/32 |
-| RGB per cell | Burst markers seen |      100/120 |      120/120 |
-| RGB per cell | Catch-up           |   387-388 ms |     60-62 ms |
+| Workload     | Metric             |         RTTY |
+| ------------ | ------------------ | -----------: |
+| RGB per row  | Loaded key p50     | 43.9-44.3 ms |
+| RGB per cell | Loaded key p50     | 44.5-48.7 ms |
+| RGB per cell | Keys over 100 ms   |         0/32 |
+| RGB per cell | Burst markers seen |      120/120 |
+| RGB per cell | Catch-up           |     60-62 ms |
+
+On plain loopback, Neovim paging takes 4.8-5.0 ms.
