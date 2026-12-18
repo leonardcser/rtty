@@ -1,6 +1,8 @@
 //! Authoritative VT state and a bounded client replica. Deltas reference a
 //! confirmed screen, not necessarily the most recently transmitted screen.
+mod predict;
 use anyhow::{Result, ensure};
+pub use predict::Predictor;
 use rtty_protocol::{Frame, Size};
 use std::collections::VecDeque;
 use vt100::{Parser, Screen};

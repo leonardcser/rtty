@@ -37,11 +37,16 @@ fn native_options() -> Options {
 }
 
 #[tokio::test]
-async fn legacy_servers_negotiate_lz4_or_raw_output() {
+async fn legacy_servers_use_their_negotiated_codec_without_recovery() {
+    use rtty_protocol::NativeCodec;
     let raw = b"rtty/1".to_vec();
-    for (protocols, lz4) in [
-        (vec![b"rtty/1-lz4".to_vec(), raw.clone()], true),
-        (vec![raw], false),
+    for (protocols, codec) in [
+        (
+            vec![b"rtty/1-zstd".to_vec(), raw.clone()],
+            NativeCodec::Zstd,
+        ),
+        (vec![b"rtty/1-lz4".to_vec(), raw.clone()], NativeCodec::Lz4),
+        (vec![raw], NativeCodec::Raw),
     ] {
         let (server, mut ticket) = listener().await;
         let (cfg, cert) =
@@ -50,27 +55,46 @@ async fn legacy_servers_negotiate_lz4_or_raw_output() {
         ticket.certificate = cert;
         let (client, accepted) =
             tokio::join!(Client::connect(ticket, native_options()), server.accept());
-        let (_input, replies) = client.unwrap().into_native();
+        let (_input, mut replies) = client.unwrap().into_native();
         let (mut server, _) = accepted.unwrap();
-        assert!(matches!(
-            (&server.output.encoder, &replies.decoder, lz4),
-            (NativeEncoder::Lz4, NativeDecoder::Lz4, true)
-                | (NativeEncoder::Raw, NativeDecoder::Raw, false)
-        ));
-        let writer = tokio::task::spawn_blocking(move || {
-            let mut data = Vec::new();
-            let code = replies
-                .write_to(|bytes| {
-                    data.extend_from_slice(bytes);
-                    Ok(())
-                })
-                .unwrap();
-            (data, code)
-        });
+        assert_eq!(
+            security::negotiated(&server.output.conn, true),
+            (codec, false)
+        );
         server.output.write(vec![42; 192]).await.unwrap();
         server.output.finish(7).await.unwrap();
-        assert_eq!(writer.await.unwrap(), (vec![42; 192], 7));
+        let output = replies.recv().await.unwrap();
+        assert!(matches!(output, Reply::Output(data) if data == [42; 192]));
+        assert!(matches!(replies.recv().await.unwrap(), Reply::Exit(7)));
     }
+}
+
+#[tokio::test]
+async fn native_recv_fills_gaps_before_the_stream_and_ignores_duplicates() {
+    let (server, ticket) = listener().await;
+    let (client, accepted) =
+        tokio::join!(Client::connect(ticket, native_options()), server.accept());
+    let mut client = client.unwrap();
+    let (mut server, _) = accepted.unwrap();
+    // The copies arrive out of order before any reliable output. The stream
+    // then catches up and delivers one message that has no copy.
+    for (id, byte) in [(1u64, b'b'), (0, b'a'), (1, b'b')] {
+        let packet = encode(&(id, Reply::Output(vec![byte]))).unwrap();
+        server.output.conn.send_datagram(packet.into()).unwrap();
+    }
+    timeout(Duration::from_secs(2), async {
+        for byte in b"ab" {
+            assert!(matches!(client.recv().await.unwrap(), Reply::Output(data) if data == [*byte]));
+        }
+        for byte in b"abc" {
+            server.output.write(vec![*byte]).await.unwrap();
+        }
+        server.output.finish(9).await.unwrap();
+        assert!(matches!(client.recv().await.unwrap(), Reply::Output(data) if data == b"c"));
+        assert!(matches!(client.recv().await.unwrap(), Reply::Exit(9)));
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

@@ -43,9 +43,13 @@ rtty user@host                           # open a shell
 rtty user@host -- htop                   # run a command
 rtty --port 60001 user@host              # fix the UDP port
 rtty --mode screen --fps 120 user@host   # screen mode
+rtty --predict user@host                 # local echo (experimental)
 ```
 
 Try `rtty --local` without a server. Press `Ctrl-]` to disconnect.
+
+Leave `--predict` off when entering secrets. It guesses when the remote program
+will echo your typing and can briefly display private input.
 
 Each session needs one reachable UDP port, by default a free one in
 **60000-61000**. Behind NAT, forward a fixed port and use `--port` with
@@ -60,21 +64,28 @@ Each session needs one reachable UDP port, by default a free one in
 
 ## Benchmarks
 
-Median time from a keypress to the new content reaching the terminal, on a
-simulated 2 Mbps link with 40 ms round-trip latency:
+Time from pressing a key to seeing its full effect, with a 50 ms round trip:
 
-| Workload                    |          SSH |     Mosh |     RTTY |
-| --------------------------- | -----------: | -------: | -------: |
-| Neovim, 60 lines/s          |     50-51 ms |    61 ms | 41-42 ms |
-| Neovim, 60 pages/s          | 2063-2521 ms |    63 ms |    43 ms |
-| Lazygit, 30 diff scrolls/s  |     60-63 ms | 54-55 ms |    42 ms |
-| Lazygit, 20 file switches/s |   380-388 ms | 50-66 ms | 44-45 ms |
-| less, 60 lines/s            |     50-51 ms |    61 ms |    41 ms |
+![Paging through Neovim at 1 Mbps takes 52 ms with RTTY, 69 ms with Mosh and 1.4 s with SSH. At 5% loss, p95 line scrolling takes 101 ms with RTTY, 198 ms with Mosh and 158 ms with SSH.](benchmarks/plot.png)
 
-Ranges cover two runs. SSH uses its default settings, without compression. Mosh
-is a local fork with prediction disabled. RTTY uses native mode, where
-compression can cost a little time on fast links. See the
-[benchmark guide](BENCHMARKS.md) for the setup and limits.
+Median times on a fast network (100 Mbps, 10 ms round trip) and a poor one
+(2 Mbps, 100 ms, 5% packet loss each way):
+
+|                       | Fast: SSH |  Mosh |  RTTY | Poor: SSH |   Mosh |   RTTY |
+| --------------------- | --------: | ----: | ----: | --------: | -----: | -----: |
+| Typing                |     20 ms | 20 ms | 10 ms |    148 ms | 0.1 ms | 100 ms |
+| Neovim, line by line  |     20 ms | 23 ms | 11 ms |    152 ms | 149 ms | 103 ms |
+| Neovim, page by page  |     21 ms | 24 ms | 12 ms |     5.0 s | 141 ms | 137 ms |
+| Typing, busy screen   |     23 ms | 41 ms | 10 ms |      18 s |    n/a | 696 ms |
+
+Mosh predicts typing before the server replies. With experimental `--predict`,
+RTTY also showed typed characters in 0.1 ms at the Bash prompt on the poor
+network. That measures local display, not a faster server response.
+
+Measured with OpenSSH 10.6p2, Mosh 1.4.0 and RTTY 0.1.0, all with default
+settings. `n/a` means the test never detected a stable starting screen. See the
+[benchmark guide](benchmarks/README.md) for the method, more results and how
+to run it.
 
 ## Security
 

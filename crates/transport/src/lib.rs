@@ -1,12 +1,14 @@
 //! Single-use SSH bootstrap followed by an authenticated QUIC session.
+mod delivery;
 mod framing;
 mod roaming;
 mod security;
 use anyhow::{Context, Result, ensure};
-use quinn::{Connection, Endpoint, SendStream, TransportConfig};
+use delivery::Sender;
+use quinn::{Connection, Endpoint, TransportConfig};
 use rtty_protocol::{
-    Event, Frame, Hello, MAX_CONTROL, MAX_PACKET, NativeDecoder, NativeEncoder, Options, Reply,
-    Ticket, VERSION, decode, encode,
+    Event, Frame, Hello, MAX_CONTROL, MAX_PACKET, Mode, NativeDecoder, NativeEncoder, Options,
+    Reply, Ticket, VERSION, decode, encode,
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
@@ -89,14 +91,16 @@ impl Listener {
             hello.options.validate()?;
             let proof = security::proof(&conn, &self.ticket.token, b"server")?;
             framing::write(&mut send, &proof).await?;
-            let events = framing::incoming(recv, MAX_CONTROL, conn.clone());
+            let native = matches!(hello.options.mode, Mode::Native { .. });
+            let (codec, recovery) = security::negotiated(&conn, native);
+            let events = delivery::receive(recv, MAX_CONTROL, conn.clone(), recovery);
             let server = Server {
                 events: Events(events),
                 output: Output {
                     _endpoint: self.endpoint,
-                    encoder: security::native_codec(&conn, &hello.options.mode).encoder()?,
+                    encoder: codec.encoder()?,
+                    send: Sender::new(send, (native && recovery).then(|| conn.clone())),
                     conn,
-                    send,
                     next_window_check: std::time::Instant::now(),
                 },
             };
@@ -122,6 +126,7 @@ pub async fn read_ticket(input: &mut (impl AsyncRead + Unpin)) -> Result<Ticket>
 pub struct Client {
     input: ClientInput,
     replies: Replies,
+    screen: bool,
 }
 
 pub struct Replies {
@@ -130,23 +135,17 @@ pub struct Replies {
 }
 
 impl Replies {
-    /// Drain native output on the terminal writer thread, not the keyboard task.
-    pub fn write_to(mut self, mut write: impl FnMut(&[u8]) -> std::io::Result<()>) -> Result<u32> {
-        loop {
-            let reply = self.rx.blocking_recv().context("reply stream closed")??;
-            match self.decoder.decode(reply)? {
-                Reply::Output(bytes) => write(&bytes)?,
-                Reply::Exit(code) => return Ok(code),
-                _ => anyhow::bail!("expected native output"),
-            }
-        }
+    /// Safe to cancel: a reply is either returned or left in the queue.
+    pub async fn recv(&mut self) -> Result<Reply> {
+        let reply = self.rx.recv().await.context("reply stream closed")??;
+        self.decoder.decode(reply)
     }
 }
 
 pub struct ClientInput {
     _endpoint: Endpoint,
     conn: Connection,
-    send: SendStream,
+    send: Sender,
 }
 
 /// Only an initial network timeout is safe to retry over another transport.
@@ -222,7 +221,9 @@ impl Client {
             let conn = timeout(Duration::from_secs(5), connecting)
                 .await
                 .map_err(|_| QuicTimeout)??;
-            let decoder = security::native_codec(&conn, &options.mode).decoder()?;
+            let native = matches!(options.mode, Mode::Native { .. });
+            let (codec, recovery) = security::negotiated(&conn, native);
+            let decoder = codec.decoder()?;
             let (mut send, mut recv) = conn.open_bi().await?;
             let proof = security::proof(&conn, &ticket.token, b"client")?;
             framing::write(
@@ -240,7 +241,7 @@ impl Client {
                 bool::from(reply.ct_eq(&expected)),
                 "server authentication failed"
             );
-            let replies = framing::incoming(recv, MAX_PACKET, conn.clone());
+            let replies = delivery::receive(recv, MAX_PACKET, conn.clone(), native && recovery);
             tokio::spawn(roaming::monitor(
                 endpoint.clone(),
                 conn.clone(),
@@ -248,10 +249,11 @@ impl Client {
                 idle,
             ));
             Ok(Self {
+                screen: !native,
                 input: ClientInput {
                     _endpoint: endpoint,
+                    send: Sender::new(send, recovery.then(|| conn.clone())),
                     conn,
-                    send,
                 },
                 replies: Replies {
                     rx: replies,
@@ -263,7 +265,7 @@ impl Client {
         .context("QUIC session authentication timed out")?
     }
 
-    /// Native sessions use only the reliable stream.
+    /// Separate native output from the keyboard so they cannot block each other.
     pub fn into_native(self) -> (ClientInput, Replies) {
         (self.input, self.replies)
     }
@@ -274,17 +276,24 @@ impl Client {
 
     pub async fn recv(&mut self) -> Result<Reply> {
         tokio::select! {
-            reply = self.replies.rx.recv() => self.replies.decoder.decode(reply.context("reply stream closed")??),
+            reply = self.replies.recv() => reply,
             // A closed connection may still have reliable output, including
             // Exit, buffered in the reader. Drain it before reporting EOF.
-            Ok(packet)=self.input.conn.read_datagram()=>Ok(Reply::Frame(decode(&packet)?)),
+            // In native mode delivery owns the datagram queue.
+            Ok(packet) = self.input.conn.read_datagram(), if self.screen => {
+                Ok(Reply::Frame(decode(&packet)?))
+            }
         }
     }
 }
 
 impl ClientInput {
+    pub fn rtt(&self) -> Duration {
+        self.conn.rtt()
+    }
     pub async fn send(&mut self, event: Event) -> Result<()> {
-        framing::write(&mut self.send, &event)
+        self.send
+            .send(&event)
             .await
             .map_err(|e| stream_error(&self.conn, e))
     }
@@ -315,7 +324,7 @@ impl Events {
 pub struct Output {
     _endpoint: Endpoint,
     conn: Connection,
-    send: SendStream,
+    send: Sender,
     encoder: NativeEncoder,
     next_window_check: std::time::Instant,
 }
@@ -334,25 +343,24 @@ pub struct Session {
 
 impl Output {
     async fn send(&mut self, reply: Reply) -> Result<()> {
-        // One congestion window plus two PTY reads keeps the link busy
-        // without queuing a fixed megabyte of stale output on slow paths.
+        // Keep one congestion window in flight with a little headroom for
+        // the next write. Excess backlog delays echoes behind stale redraws.
         let now = std::time::Instant::now();
         if now >= self.next_window_check {
             let window = self.conn.stats().path.cwnd;
             self.conn
-                .set_send_window((window + 32 * 1024).clamp(64 * 1024, 1024 * 1024));
+                .set_send_window((window + 4096).clamp(12 * 1024, 1024 * 1024));
             self.next_window_check = now + Duration::from_millis(25);
         }
-        framing::write(&mut self.send, &reply).await
+        self.send.send(&reply).await
     }
     pub async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
         let reply = self.encoder.output(bytes);
         self.send(reply).await
     }
     pub async fn finish(mut self, code: u32) -> Result<()> {
-        framing::write(&mut self.send, &Reply::Exit(code)).await?;
-        self.send.finish()?;
-        let _ = timeout(Duration::from_secs(2), self.send.stopped()).await;
+        self.send.send(&Reply::Exit(code)).await?;
+        let _ = timeout(Duration::from_secs(2), self.send.finish()).await;
         Ok(())
     }
 }

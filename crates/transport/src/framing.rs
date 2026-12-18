@@ -1,10 +1,7 @@
 use anyhow::{Result, ensure};
 use rtty_protocol::{decode, encode_framed};
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    sync::mpsc,
-};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub async fn read<T: DeserializeOwned>(r: &mut (impl AsyncRead + Unpin), max: usize) -> Result<T> {
     let len = r.read_u32().await? as usize;
@@ -18,28 +15,6 @@ pub async fn write(w: &mut quinn::SendStream, message: &impl Serialize) -> Resul
     // One wakeup for the prefix and body. Quinn takes ownership of the bytes.
     w.write_chunk(encode_framed(message)?.into()).await?;
     Ok(())
-}
-
-// read_exact isn't cancellation safe. Finish each message even when a timer
-// or a datagram wins a select on the caller's side.
-pub fn incoming<T: DeserializeOwned + Send + 'static>(
-    mut stream: quinn::RecvStream,
-    max: usize,
-    conn: quinn::Connection,
-) -> mpsc::Receiver<Result<T>> {
-    let (tx, rx) = mpsc::channel(8);
-    tokio::spawn(async move {
-        loop {
-            let msg = read(&mut stream, max)
-                .await
-                .map_err(|e| super::stream_error(&conn, e));
-            let failed = msg.is_err();
-            if tx.send(msg).await.is_err() || failed {
-                break;
-            }
-        }
-    });
-    rx
 }
 
 #[cfg(test)]

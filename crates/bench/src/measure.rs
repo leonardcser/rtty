@@ -1,365 +1,266 @@
-mod app;
-use crate::Plan;
-use anyhow::{Context, Result, ensure};
-pub use app::App;
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+//! Drive one client in a local PTY and time what its user would see.
+use crate::workload::Run;
+use anyhow::{Result, ensure};
+use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
 use std::{
+    fmt,
     io::{Read, Write},
-    sync::mpsc,
+    sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
 };
 
-pub struct Stats {
-    pub key: Latency,
-    pub loaded: Latency,
-    pub sparse: Motion,
-    pub dense: Motion,
-    pub kib: f64,
+pub const ROWS: u16 = 30;
+pub const COLS: u16 = 100;
+
+// Lossy links can back off for many seconds without failing.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Times in milliseconds.
+pub struct Timing {
+    /// From launching the client until the workload is ready
+    pub ready: f64,
+    /// From each key until its effect is visible
+    pub times: Vec<f64>,
+    /// The latest any key was sent, compared with its schedule
+    slip: f64,
 }
 
-pub struct Latency {
-    pub p50: f64,
-    pub p95: f64,
-    pub p99: f64,
-    pub max: f64,
-    pub over_100ms: usize,
-}
-
-impl Latency {
-    fn new(mut times: Vec<f64>) -> Self {
-        times.sort_by(f64::total_cmp);
-        Self {
-            p50: percentile(&times, 50),
-            p95: percentile(&times, 95),
-            p99: percentile(&times, 99),
-            max: percentile(&times, 100),
-            over_100ms: times.len() - times.partition_point(|&t| t <= 100.),
-        }
+impl fmt::Display for Timing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut sorted = self.times.clone();
+        sorted.sort_by(f64::total_cmp);
+        let [p50, p95, max] = [50, 95, 100].map(|p| percentile(&sorted, p));
+        write!(
+            f,
+            "p50 {p50:.1} ms, p95 {p95:.1} ms, max {max:.1} ms, ready in {:.0} ms, keys sent up to {:.1} ms late",
+            self.ready, self.slip
+        )
     }
 }
 
-pub struct Motion {
-    pub seen: usize,
-    pub finish_ms: f64,
-    pub late_p95: f64,
-    pub fps: f64,
-    pub catch_up: usize,
-    pub stalls: usize,
-    pub recovery_ms: Option<f64>,
-    pub gap_p95: Option<f64>,
-    pub gap_max: Option<f64>,
-}
-
-impl Motion {
-    fn from_markers(
-        times: &[(u32, Instant)],
-        start: Instant,
-        fps: u32,
-        burst_baseline_ms: Option<f64>,
-    ) -> Self {
-        let period = 1000. / f64::from(fps);
-        let mut gaps: Vec<_> = times
-            .windows(2)
-            .map(|w| (w[1].1 - w[0].1).as_secs_f64() * 1000.)
-            .collect();
-        let mut late: Vec<_> = times
-            .iter()
-            .map(|&(id, at)| (at - start).as_secs_f64() * 1000. - f64::from(id) * period)
-            .collect();
-        let &(last, end) = times.last().expect("final marker was observed");
-        // Use marker IDs, not positions: a state-based client may skip frames.
-        let recovery_ms = burst_baseline_ms.and_then(|baseline| {
-            let switch = last / 2;
-            times.iter().zip(&late).find_map(|(&(id, at), &lag)| {
-                (id > switch && lag <= baseline + period)
-                    .then(|| (at - start).as_secs_f64() * 1000. - f64::from(switch) * period)
-            })
-        });
-        gaps.sort_by(f64::total_cmp);
-        late.sort_by(f64::total_cmp);
-        // Count the entire clip, including startup and any backlog at the end.
-        let elapsed = (end - start).as_secs_f64();
-        let finish_ms = elapsed * 1000. - f64::from(last) * period;
-        Self {
-            seen: times.len(),
-            finish_ms,
-            late_p95: percentile(&late, 95),
-            fps: times.len() as f64 / elapsed,
-            catch_up: gaps.partition_point(|&gap| gap < period / 2.),
-            stalls: gaps.len() - gaps.partition_point(|&gap| gap <= period + 50.),
-            recovery_ms,
-            gap_p95: (!gaps.is_empty()).then(|| percentile(&gaps, 95)),
-            gap_max: gaps.last().copied(),
-        }
-    }
-}
-
+/// Nearest rank, so the result is always a measured time.
 fn percentile(sorted: &[f64], p: usize) -> f64 {
     sorted[(sorted.len() * p).div_ceil(100) - 1]
 }
 
-// A partial redraw can leave the previous phase's final count on screen.
-// Check both phase tags as well as both copies of the counter.
-fn marker(row: &str) -> Option<(char, u32)> {
-    let phase = row.get(..1)?;
-    let digits = row.get(1..6)?;
-    if phase != row.get(11..12)? || digits != row.get(6..11)? {
-        return None;
-    }
-    Some((phase.chars().next()?, digits.parse().ok()?))
+struct Terminal {
+    screen: vt100::Parser,
+    output: mpsc::Receiver<Vec<u8>>,
+    input: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
 }
 
-struct Observer {
-    parser: vt100::Parser,
-    chunks: mpsc::Receiver<Vec<u8>>,
-    bytes: usize,
-}
-impl Observer {
-    fn read_until(&mut self, deadline: Instant) -> Result<(), mpsc::RecvTimeoutError> {
-        let chunk = self
-            .chunks
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
-        self.bytes += chunk.len();
-        self.parser.process(&chunk);
-        Ok(())
-    }
-
-    fn observe(&mut self, phase: char, goal: u32, timeout: Duration) -> Result<()> {
-        self.track(phase, goal, timeout, |_| {})
-    }
-    fn track(
-        &mut self,
-        phase: char,
-        goal: u32,
-        timeout: Duration,
-        mut seen: impl FnMut(u32),
-    ) -> Result<()> {
-        let mut previous = None;
-        let deadline = Instant::now() + timeout;
-        loop {
-            ensure!(
-                Instant::now() < deadline,
-                "timed out waiting for marker {phase}{goal}"
-            );
-            self.read_until(deadline).with_context(|| {
-                format!(
-                    "waiting for {phase}{goal}: check the client, authentication and worker PATH"
-                )
-            })?;
-            let y = if phase == 'D' { ROWS - 1 } else { 0 };
-            let row = self.parser.screen().contents_between(y, 0, y, 12);
-            if let Some((tag, id)) = marker(&row)
-                && tag == phase
-                && previous.is_none_or(|last| id > last)
-            {
-                previous = Some(id);
-                seen(id);
-                if id == goal {
-                    return Ok(());
+impl Terminal {
+    fn open(cmd: CommandBuilder) -> Result<Self> {
+        let pair = native_pty_system().openpty(PtySize {
+            rows: ROWS,
+            cols: COLS,
+            pixel_width: COLS * 10,
+            pixel_height: ROWS * 20,
+        })?;
+        let mut reader = pair.master.try_clone_reader()?;
+        let (tx, output) = mpsc::sync_channel(32);
+        let child = pair.slave.spawn_command(cmd)?;
+        thread::spawn(move || {
+            let mut buf = [0; 16384];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
                 }
             }
-        }
-    }
-    fn scenarios(&mut self, plan: &Plan, mut stdin: impl Write) -> Result<Stats> {
-        let timeout = Duration::from_secs(15);
-        self.observe('K', 0, timeout)?;
-        self.bytes = 0;
-        let mut times = Vec::new();
-        for n in 1..=plan.samples {
-            if plan.gap_ms > 0 {
-                thread::sleep(Duration::from_millis(plan.gap_ms.into()));
-            }
-            let start = Instant::now();
-            stdin.write_all(b"x")?;
-            self.observe('K', n, timeout)?;
-            times.push(start.elapsed().as_secs_f64() * 1000.);
-        }
-        let key = Latency::new(times);
-        let mut animation = |phase| -> Result<Motion> {
-            let mut markers = Vec::with_capacity(plan.frames as usize);
-            let duration = Duration::from_secs_f64(f64::from(plan.frames) / f64::from(plan.fps));
-            let start = Instant::now();
-            stdin.write_all(b"x")?;
-            self.track(phase, plan.frames, timeout + duration, |id| {
-                markers.push((id, Instant::now()))
-            })?;
-            let baseline = (plan.burst && phase == 'D').then_some(key.p50);
-            Ok(Motion::from_markers(&markers, start, plan.fps, baseline))
-        };
-        let sparse = animation('S')?;
-        let dense = animation('D')?;
-        stdin.write_all(b"x")?;
-        self.observe('L', 0, timeout)?;
-        let mut loaded = Vec::new();
-        for n in 1..=plan.samples {
-            // Vary phase relative to the frame clock. Keep parsing output
-            // during the gap so reader backlog doesn't inflate key latency.
-            let due = Instant::now() + Duration::from_millis(25 + u64::from((n * 7) % 19));
-            while Instant::now() < due && self.read_until(due).is_ok() {}
-            let start = Instant::now();
-            stdin.write_all(b"x")?;
-            self.observe('L', n, timeout)?;
-            loaded.push(start.elapsed().as_secs_f64() * 1000.);
-        }
-        stdin.write_all(b"x")?;
-        Ok(Stats {
-            key,
-            loaded: Latency::new(loaded),
-            sparse,
-            dense,
-            kib: self.bytes as f64 / 1024.,
+        });
+        Ok(Self {
+            screen: vt100::Parser::new(ROWS.try_into()?, COLS.try_into()?, 0),
+            output,
+            input: pair.master.take_writer()?,
+            child,
         })
     }
-}
 
-pub fn run(cmd: CommandBuilder, plan: &Plan) -> Result<Stats> {
-    session(cmd, |observer, stdin, _| observer.scenarios(plan, stdin))
-}
-
-pub fn startup(runs: u32, command: impl Fn() -> Result<CommandBuilder>) -> Result<(f64, f64, f64)> {
-    let mut samples = Vec::new();
-    for _ in 0..runs {
-        let ms = session(command()?, |observer, mut stdin, start| {
-            observer.observe('K', 0, Duration::from_secs(30))?;
-            let ms = start.elapsed().as_secs_f64() * 1000.;
-            stdin.write_all(b"x\r")?;
-            Ok(ms)
-        })?;
-        samples.push(ms);
-    }
-    let first = samples.remove(0);
-    samples.sort_by(f64::total_cmp);
-    Ok((first, percentile(&samples, 50), percentile(&samples, 95)))
-}
-
-const ROWS: u16 = 30;
-const COLS: u16 = 100;
-
-fn session<T>(
-    cmd: CommandBuilder,
-    measure: impl FnOnce(&mut Observer, Box<dyn Write + Send>, Instant) -> Result<T>,
-) -> Result<T> {
-    let pair = native_pty_system().openpty(PtySize {
-        rows: ROWS,
-        cols: COLS,
-        pixel_width: 1000,
-        pixel_height: 600,
-    })?;
-    let mut reader = pair.master.try_clone_reader()?;
-    let stdin = pair.master.take_writer()?;
-    let start = Instant::now();
-    let mut child = pair.slave.spawn_command(cmd)?;
-    drop(pair.slave);
-    let (tx, chunks) = mpsc::sync_channel(32);
-    thread::spawn(move || {
-        let mut buf = [0; 16384];
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                break;
+    /// Process the next output. False if there was none before the deadline.
+    fn update(&mut self, deadline: Instant) -> Result<bool> {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match self.output.recv_timeout(wait) {
+            Ok(bytes) => {
+                self.screen.process(&bytes);
+                Ok(true)
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(false),
+            Err(RecvTimeoutError::Disconnected) => {
+                let screen = self.screen.screen().contents();
+                anyhow::bail!("client exited early: {}", screen.trim())
             }
         }
-    });
-    let mut observer = Observer {
-        parser: vt100::Parser::new(ROWS.try_into()?, COLS.try_into()?, 0),
-        chunks,
-        bytes: 0,
-    };
-    let stats = measure(&mut observer, stdin, start);
-    if stats.is_err() {
-        let _ = child.kill();
-    } else {
-        // Frames still in flight after the stop key can fill the PTY and
-        // block the client before exit. Drain them outside the timed run.
-        let deadline = Instant::now() + Duration::from_secs(15);
+    }
+
+    fn ready(&mut self, workload: &dyn Run, deadline: Instant) -> Result<Instant> {
+        let mut first = None;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match observer.chunks.recv_timeout(left) {
-                Ok(_) if !left.is_zero() => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    anyhow::bail!("client did not finish after final input");
+            // Require a stable initial position, not a silent terminal. Animated
+            // output can keep update() ready even after the deadline.
+            let now = Instant::now();
+            let next = match first {
+                Some(at) => {
+                    let settled = at + Duration::from_millis(500);
+                    if now >= settled {
+                        return Ok(at);
+                    }
+                    settled.min(deadline)
+                }
+                None => deadline,
+            };
+            ensure!(now < deadline, "initial position did not settle");
+            if self.update(next)? {
+                if workload.visible(self.screen.screen()) == Some(0) {
+                    first.get_or_insert_with(Instant::now);
+                } else {
+                    first = None;
                 }
             }
         }
     }
-    let status = child.wait()?;
-    let stats = stats?;
-    ensure!(status.success(), "client exited with {status}");
-    Ok(stats)
+
+    fn close(mut self) -> Result<()> {
+        // Output still in flight can fill the PTY and block the client's exit.
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match self.output.recv_timeout(wait) {
+                Ok(_) if !wait.is_zero() => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+                _ => anyhow::bail!("client did not finish"),
+            }
+        }
+        let status = self.child.wait()?;
+        ensure!(status.success(), "client exited with {status}");
+        Ok(())
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+pub fn run(cmd: CommandBuilder, workload: &dyn Run, keys: u32, rate: u32) -> Result<Timing> {
+    let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.;
+    let launch = Instant::now();
+    let mut terminal = Terminal::open(cmd)?;
+    let ready = terminal.ready(workload, launch + PATIENCE)?;
+
+    let period = Duration::from_secs(1) / rate;
+    let start = Instant::now();
+    let deadline = start + period * keys + PATIENCE;
+    let mut sent = Vec::new();
+    let mut times = Vec::new();
+    while times.len() < keys as usize {
+        let n = sent.len() as u32;
+        let due = if n < keys {
+            start + period * n
+        } else {
+            deadline
+        };
+        let now = Instant::now();
+        if n < keys && now >= due {
+            sent.push(now);
+            terminal.input.write_all(&[workload.key(n)])?;
+            continue;
+        }
+        ensure!(
+            now < deadline,
+            "only {} of {keys} keys visible",
+            times.len()
+        );
+        if !terminal.update(due)? {
+            continue;
+        }
+        // Several keys can become visible in one update.
+        if let Some(visible) = workload.visible(terminal.screen.screen())
+            && visible <= n
+            && visible as usize > times.len()
+        {
+            let now = Instant::now();
+            times.extend(
+                sent[times.len()..visible as usize]
+                    .iter()
+                    .map(|&key| ms(key, now)),
+            );
+        }
+    }
+    let late = sent
+        .iter()
+        .zip(0..)
+        .map(|(&at, n)| ms(start + period * n, at));
+    let slip = late.fold(0., f64::max);
+    terminal.input.write_all(workload.quit())?;
+    terminal.close()?;
+    Ok(Timing {
+        ready: ms(launch, ready),
+        times,
+        slip,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn startup_opens_a_new_pty_for_every_sample() {
-        let calls = std::cell::Cell::new(0);
-        startup(3, || {
-            calls.set(calls.get() + 1);
-            let mut cmd = CommandBuilder::new("sh");
-            cmd.args(["-c", crate::PROBE]);
-            Ok(cmd)
-        })
-        .unwrap();
-        assert_eq!(calls.get(), 3);
+
+    /// Echoes each key only after every key has been typed.
+    struct Held;
+    impl Run for Held {
+        fn serve(&self) -> Result<()> {
+            unreachable!()
+        }
+        fn key(&self, _: u32) -> u8 {
+            b'x'
+        }
+        fn visible(&self, screen: &vt100::Screen) -> Option<u32> {
+            let count = screen.contents().strip_prefix('>')?.len();
+            Some(count as u32)
+        }
+        fn quit(&self) -> &'static [u8] {
+            b"q"
+        }
     }
+
     #[test]
-    fn drains_in_flight_output_after_last_marker() {
+    fn keys_that_appear_together_are_each_timed_from_their_own_press() {
+        let mut cmd = CommandBuilder::new("bash");
+        cmd.args([
+            "-c",
+            "stty raw -echo; printf '>'; read -rN3 keys; printf %s \"$keys\"; read -rN1",
+        ]);
+        let run = run(cmd, &Held, 3, 20).unwrap();
+        assert_eq!(run.times.len(), 3);
+        assert!(run.times[0] >= 100. && run.times[0] > run.times[1] + 25.);
+        assert!(run.times[1] > run.times[2] + 25.);
+    }
+
+    #[test]
+    fn unrelated_output_does_not_extend_startup() {
         let mut cmd = CommandBuilder::new("sh");
-        cmd.args(["-c", "dd if=/dev/zero bs=8192 count=128 2>/dev/null"]);
-        session(cmd, |_, _, _| Ok(())).unwrap();
+        cmd.args(["-c", "while :; do printf x; done"]);
+        let mut terminal = Terminal::open(cmd).unwrap();
+        let result = terminal.ready(&Held, Instant::now() + Duration::from_millis(30));
+        assert!(result.unwrap_err().to_string().contains("did not settle"));
     }
+
     #[test]
-    fn delayed_bursts_and_skipped_frames_do_not_inflate_delivery_rate() {
-        let start = Instant::now();
-        let times =
-            [(1, 70), (2, 73), (4, 100)].map(|(id, ms)| (id, start + Duration::from_millis(ms)));
-        let m = Motion::from_markers(&times, start, 50, None);
-        assert_eq!(m.finish_ms, 20.);
-        assert_eq!(m.late_p95, 50.);
-        assert_eq!(m.fps, 30.);
-        assert_eq!(m.catch_up, 1);
-        assert_eq!(m.gap_max, Some(27.));
-        assert_eq!(
-            Motion::from_markers(&times[..1], start, 50, None).gap_max,
-            None
-        );
+    fn a_client_that_exits_early_reports_its_screen() {
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", "echo no route to host; exit 1"]);
+        let error = run(cmd, &Held, 1, 20).err().unwrap().to_string();
+        assert!(error.contains("no route to host"), "{error}");
     }
+
     #[test]
-    fn burst_recovery_uses_scheduled_ids_and_the_unloaded_baseline() {
-        let start = Instant::now();
-        let times = [(1, 30), (6, 130), (8, 140), (12, 150)]
-            .map(|(id, ms)| (id, start + Duration::from_millis(ms)));
-        let m = Motion::from_markers(&times, start, 100, Some(25.));
-        assert_eq!(m.stalls, 1);
-        assert_eq!(m.recovery_ms, Some(90.));
-        assert_eq!(
-            Motion::from_markers(&times, start, 100, Some(10.)).recovery_ms,
-            None
-        );
-    }
-    #[test]
-    fn isolated_slow_key_is_visible_even_when_p99_is_fast() {
-        let mut samples = vec![5.; 98];
-        samples.extend([300., 100.]);
-        let keys = Latency::new(samples);
-        assert_eq!(keys.p99, 100.);
-        assert_eq!(keys.max, 300.);
-        assert_eq!(keys.over_100ms, 1);
-    }
-    #[test]
-    fn ignores_torn_or_unrelated_markers() {
-        assert_eq!(marker("S0001000009S"), None);
-        assert_eq!(marker("D0006000060S"), None);
-        assert_eq!(marker("S0001000010S"), Some(('S', 10)));
-        assert_eq!(marker("$ "), None);
-    }
-    #[test]
-    fn nearest_rank_preserves_tail() {
-        assert_eq!(percentile(&[1., 2., 7., 55.], 99), 55.);
+    fn percentiles_are_measured_times_and_keep_the_tail() {
         assert_eq!(percentile(&[1., 2., 7., 55.], 50), 2.);
+        assert_eq!(percentile(&[1., 2., 7., 55.], 95), 55.);
     }
 }

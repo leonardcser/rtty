@@ -1,14 +1,16 @@
-use crate::Display;
+use crate::{Args, Display};
 use anyhow::{Context, Result};
 use crossterm::terminal;
 use rtty_protocol::{Event, MAX_INPUT, Reply, Size};
-use rtty_screen::{Replica, Update};
-use rtty_transport::Client;
+use rtty_screen::{Predictor, Replica, Update};
+use rtty_transport::{Client, Replies};
 use std::{
     io::{self, Read, Write},
     thread,
+    time::{Duration, Instant},
 };
 use tokio::{
+    runtime::Handle,
     signal::unix::{SignalKind, signal},
     sync::mpsc,
 };
@@ -79,7 +81,64 @@ fn keyboard() -> mpsc::Receiver<io::Result<Vec<u8>>> {
     rx
 }
 
-pub async fn interact(client: Client, mode: Display, stats: bool) -> Result<u32> {
+/// What the terminal writer needs to know about local events, to predict echo.
+enum Local {
+    Input { bytes: Vec<u8>, rtt: Duration },
+    Resize(Size),
+}
+
+/// Write native output to the terminal, which may block. Returns the exit code.
+async fn write(
+    mut replies: Replies,
+    mut prediction: Option<(Predictor, mpsc::Receiver<Local>)>,
+    bytes: &mut usize,
+) -> Result<u32> {
+    loop {
+        let reply = if let Some((predictor, local)) = &mut prediction {
+            if local.is_closed() {
+                output(&predictor.reset())?;
+                prediction = None;
+                continue;
+            }
+            let deadline = predictor.deadline();
+            tokio::select! {
+                reply = replies.recv() => reply,
+                Some(event) = local.recv() => {
+                    let text = match event {
+                        Local::Input { bytes, rtt } => predictor.input(&bytes, rtt, Instant::now()),
+                        Local::Resize(size) => predictor.resize(size),
+                    };
+                    if !text.is_empty() { output(&text)?; }
+                    continue;
+                }
+                _ = async { tokio::time::sleep_until(deadline.unwrap().into()).await }, if deadline.is_some() => {
+                    output(&predictor.expire(Instant::now()))?;
+                    continue;
+                }
+            }
+        } else {
+            replies.recv().await
+        };
+        if let Ok(Reply::Output(text)) = reply {
+            *bytes += text.len();
+            match &mut prediction {
+                Some((predictor, _)) => output(&predictor.output(&text))?,
+                None => output(&text)?,
+            }
+        } else {
+            if let Some((mut predictor, _)) = prediction {
+                output(&predictor.reset())?;
+            }
+            match reply? {
+                Reply::Exit(code) => return Ok(code),
+                _ => anyhow::bail!("expected native output"),
+            }
+        }
+    }
+}
+
+pub async fn interact(client: Client, args: &Args) -> Result<u32> {
+    let mode = args.mode;
     let mut resize = signal(SignalKind::window_change())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -108,20 +167,38 @@ pub async fn interact(client: Client, mode: Display, stats: bool) -> Result<u32>
     let code = match mode {
         Display::Native => {
             let (mut input, replies) = client.into_native();
+            let (mut tell, prediction) = if args.predict {
+                let (tx, rx) = mpsc::channel(64);
+                (Some(tx), Some((Predictor::new(size()?), rx)))
+            } else {
+                (None, None)
+            };
+            // A terminal that stops reading must not block the keyboard.
             let mut writer = tokio::task::spawn_blocking(move || {
                 let mut bytes = 0;
-                let result = replies.write_to(|data| {
-                    output(data)?;
-                    bytes += data.len();
-                    Ok(())
-                });
-                (result, bytes)
+                let result = write(replies, prediction, &mut bytes);
+                (Handle::current().block_on(result), bytes)
             });
             let forward = async {
                 loop {
                     let event = next().await?;
                     let done = matches!(event, Event::Disconnect);
+                    let echo = match &event {
+                        Event::Input(bytes) if tell.is_some() => Some(Local::Input {
+                            bytes: bytes.clone(),
+                            rtt: input.rtt(),
+                        }),
+                        Event::Resize(size) if tell.is_some() => Some(Local::Resize(*size)),
+                        _ => None,
+                    };
                     input.send(event).await?;
+                    // Never block the keyboard. After a missed event the shadow
+                    // screen cannot safely predict, so close its input channel.
+                    if let (Some(tx), Some(echo)) = (&tell, echo)
+                        && tx.try_send(echo).is_err()
+                    {
+                        tell = None;
+                    }
                     if done {
                         return anyhow::Ok(0);
                     }
@@ -147,7 +224,7 @@ pub async fn interact(client: Client, mode: Display, stats: bool) -> Result<u32>
         },
     };
     drop(guard);
-    if stats {
+    if args.stats {
         counters.print();
     }
     Ok(code)

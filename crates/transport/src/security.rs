@@ -12,25 +12,32 @@ use rustls::{
 use std::sync::Arc;
 
 pub const NAME: &str = "rtty.invalid";
+const RECOVERY: &[u8] = b"rtty/1-zstd-recovery";
 const ZSTD: &[u8] = b"rtty/1-zstd";
 const LZ4: &[u8] = b"rtty/1-lz4";
 
 fn protocols() -> Vec<Vec<u8>> {
-    vec![ZSTD.to_vec(), LZ4.to_vec(), b"rtty/1".to_vec()]
+    vec![
+        RECOVERY.to_vec(),
+        ZSTD.to_vec(),
+        LZ4.to_vec(),
+        b"rtty/1".to_vec(),
+    ]
 }
 
-pub fn native_codec(conn: &Connection, mode: &rtty_protocol::Mode) -> NativeCodec {
-    if !matches!(mode, rtty_protocol::Mode::Native { .. }) {
-        return NativeCodec::Raw;
-    }
+/// Older native clients may interpret any datagram as a screen frame.
+/// Only send recovery copies if the peer explicitly negotiated them.
+pub fn negotiated(conn: &Connection, native: bool) -> (NativeCodec, bool) {
     let handshake = conn
         .handshake_data()
         .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
-    match handshake.as_ref().and_then(|data| data.protocol.as_deref()) {
-        Some(ZSTD) => NativeCodec::Zstd,
-        Some(LZ4) => NativeCodec::Lz4,
+    let protocol = handshake.as_ref().and_then(|data| data.protocol.as_deref());
+    let codec = match protocol {
+        Some(RECOVERY | ZSTD) if native => NativeCodec::Zstd,
+        Some(LZ4) if native => NativeCodec::Lz4,
         _ => NativeCodec::Raw,
-    }
+    };
+    (codec, protocol == Some(RECOVERY))
 }
 
 pub fn provider(require_pq: bool) -> Arc<CryptoProvider> {

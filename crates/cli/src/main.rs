@@ -44,6 +44,10 @@ struct Args {
     /// Native passes through all bytes; screen is experimental text-grid sync
     #[arg(long, value_enum, default_value = "native")]
     mode: Display,
+    /// Predict typed characters on slow links (experimental, native only).
+    /// May display sensitive input. Leave off when entering secrets.
+    #[arg(long)]
+    predict: bool,
     /// Animation rate in screen mode (key responses may update sooner)
     #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u16).range(1..=120))]
     fps: u16,
@@ -84,6 +88,10 @@ async fn main() -> Result<ExitCode> {
         !args.local || args.address.is_none_or(|ip| ip.is_loopback()),
         "--local requires a loopback address"
     );
+    ensure!(
+        !args.predict || matches!(args.mode, Display::Native),
+        "--predict requires native mode"
+    );
     let mode = match args.mode {
         Display::Screen => Mode::Screen { fps: args.fps },
         Display::Native => Mode::Native {
@@ -121,7 +129,7 @@ async fn main() -> Result<ExitCode> {
 
 async fn run(args: &Args, options: Options) -> Result<u32> {
     let (client, local_server) = bootstrap::connect(args, options).await?;
-    let result = terminal::interact(client, args.mode, args.stats).await;
+    let result = terminal::interact(client, args).await;
     if let Some(mut child) = local_server {
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     }
