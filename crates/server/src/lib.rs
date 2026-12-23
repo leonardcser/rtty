@@ -42,7 +42,7 @@ async fn native(mut server: Server, mut pty: Pty, mut output: pty::Output) -> Re
         }
     };
     let write = async {
-        while let Some(bytes) = output.recv().await {
+        while let Some(bytes) = output.recv_joined().await {
             server.output.write(bytes?).await?;
         }
         anyhow::Ok(())
