@@ -36,15 +36,31 @@ Host my-server
 
 ### Lost packets
 
-A lost key can take an extra round trip or more to retransmit. When both ends
-support recovery, each sender watches for loss reported by QUIC. After a loss,
-it schedules a second copy of small messages (up to 256 bytes framed) in a QUIC
-datagram about 2 ms later. After 128 sent packets without further observed loss,
-it stops copying. The first loss on a clean link still needs normal recovery.
+A lost key can take an extra round trip or more to resend. So the client sends
+every key twice: in the ordered stream, and about 2 ms later in a QUIC datagram.
 
-The ordered stream carries every message. A datagram can fill a gap early but
-cannot skip one. The receiver delivers each message once. Screen updates have
-their own datagrams and do not use this mechanism.
+Other small messages (up to 256 bytes framed) are copied only after a loss, until
+128 packets pass without another. The first one lost still needs a normal resend.
+Both ends must support this.
+
+The receiver delivers each message once and in order. Screen updates have their
+own datagrams and do not use this mechanism.
+
+### Outages
+
+While a network is down, QUIC waits longer and longer between probes, so it can
+notice seconds late that the network is back. RTTY probes every 250 ms instead,
+or every second after half a minute. Both ends start after half a second plus two
+round trips without a confirmation. An idle session sends nothing extra.
+
+### Compression
+
+Native mode compresses output with Zstd as it is sent. Both ends remember the
+last 64 KiB, so drawing recent text again costs almost nothing. Older peers use
+Zstd or LZ4 without this memory.
+
+A PTY splits large writes into pieces of about 4 KiB. RTTY joins them, waiting at
+most 1 ms for the next, so fewer redraws appear half drawn.
 
 ### Screen mode
 
@@ -81,17 +97,20 @@ scrollback or side effects. Use native mode when every byte matters. See the
 ### Typing prediction
 
 With `--predict`, native mode shows typed characters before the server echoes
-them. This is experimental and only used when the round trip is 30 ms or more. It
-is deliberately cautious:
+them, at a shell prompt or in a full-screen program such as an editor. This is
+experimental and only used when the round trip is 30 ms or more. It is
+deliberately cautious:
 
-- It looks for a literal echo of recently typed ASCII that advanced the cursor
-  on the same line. It avoids alternate screens, hidden cursors and occupied cells.
-- It erases guesses before writing server output and stops guessing on edits,
-  unexpected output, a resize or a pause.
+- It starts once the program has echoed a key in the expected place. It starts
+  over after a pause, a wrong guess or any key other than printable ASCII.
+- It only adds text at a visible cursor. It never guesses an insert, a delete or
+  a line wrap.
+- Server output and remaining guesses appear in one update, so text does not
+  flicker and wrong guesses are replaced.
 
-This is a heuristic. RTTY cannot tell when a remote program disables echo. A
-wrong guess can leave a visual artifact or briefly show private input. Leave
-prediction off when entering secrets.
+This is a heuristic. RTTY cannot tell when a remote program disables echo, so a
+wrong guess can briefly show private input. Leave prediction off when entering
+secrets.
 
 ## SSH
 
