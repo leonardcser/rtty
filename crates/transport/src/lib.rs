@@ -5,7 +5,7 @@ mod outage;
 mod roaming;
 mod security;
 use anyhow::{Context, Result, ensure};
-use delivery::Sender;
+use delivery::{Copy, Sender};
 use outage::{Link, Outage};
 use quinn::{Connection, ConnectionError, Endpoint, TransportConfig};
 use rtty_protocol::{
@@ -307,8 +307,13 @@ impl ClientInput {
         self.conn.rtt()
     }
     pub async fn send(&mut self, event: Event) -> Result<()> {
+        // Keys are rare and tiny. Copying each one hides even the first loss.
+        let copy = match &event {
+            Event::Input(bytes) if bytes.len() <= 32 => Copy::Always,
+            _ => Copy::AfterLoss,
+        };
         self.send
-            .send(&event)
+            .send(&event, copy)
             .await
             .map_err(|e| stream_error(&self.conn, e))
     }
@@ -369,14 +374,14 @@ impl Output {
                 .set_send_window((window + 4096).clamp(12 * 1024, 1024 * 1024));
             self.next_window_check = now + Duration::from_millis(25);
         }
-        self.send.send(&reply).await
+        self.send.send(&reply, Copy::AfterLoss).await
     }
     pub async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
         let reply = self.encoder.output(bytes)?;
         self.send(reply).await
     }
     pub async fn finish(mut self, code: u32) -> Result<()> {
-        self.send.send(&Reply::Exit(code)).await?;
+        self.send.send(&Reply::Exit(code), Copy::AfterLoss).await?;
         let _ = timeout(Duration::from_secs(2), self.send.finish()).await;
         Ok(())
     }

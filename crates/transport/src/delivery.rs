@@ -22,6 +22,13 @@ const PENDING: usize = 8;
 // Messages that may overtake a missing one.
 const LOOKAHEAD: u64 = 64;
 
+/// When to send a second copy of a small message.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Copy {
+    AfterLoss,
+    Always,
+}
+
 pub struct Sender {
     stream: SendStream,
     next: u64,
@@ -75,13 +82,13 @@ impl Sender {
         }
     }
 
-    pub async fn send(&mut self, message: &impl Serialize) -> Result<()> {
+    pub async fn send(&mut self, message: &impl Serialize, copy: Copy) -> Result<()> {
         let framed = encode_framed(message)?;
         let id = self.next;
         self.next += 1;
         if framed.len() <= COPY_LIMIT
             && let Some(copies) = &mut self.copies
-            && copies.active()
+            && (copies.active() || copy == Copy::Always)
             && let Ok(slot) = copies.tx.try_reserve()
         {
             let mut copy = encode(&id)?;
