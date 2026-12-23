@@ -188,6 +188,8 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
             let _ = self.child.kill();
+            // Unread output blocks the client's exit, so read it all first.
+            while self.output.recv().is_ok() {}
             let _ = self.child.wait();
         }
     }
