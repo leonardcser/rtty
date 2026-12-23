@@ -29,26 +29,39 @@ fn protocols() -> Vec<Vec<u8>> {
     ]
 }
 
-/// Older native clients may interpret any datagram as a screen frame.
-/// Only send recovery copies if the peer explicitly negotiated them.
-pub fn negotiated(conn: &Connection, native: bool) -> (Codec, bool) {
+/// What the peer understands. Older native clients may interpret any datagram
+/// as a screen frame, so each use of datagrams has to be negotiated.
+#[derive(Debug, PartialEq)]
+pub struct Features {
+    pub codec: Codec,
+    /// Recovery copies of small messages to the server
+    pub input_copies: bool,
+    /// The same to the client, where screen mode uses datagrams for frames
+    pub output_copies: bool,
+    /// Empty datagrams that probe for the end of an outage
+    pub probes: bool,
+}
+
+pub fn negotiated(conn: &Connection, native: bool) -> Features {
     let handshake = conn
         .handshake_data()
         .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
     let protocol = handshake.as_ref().and_then(|data| data.protocol.as_deref());
-    let codec = match protocol {
-        Some(HISTORY) if native => Codec::ZstdHistory,
-        Some(HISTORY | SCREEN_ZSTD) => Codec::Zstd,
-        // All earlier screen protocols use LZ4, even with raw native output.
-        _ if !native => Codec::Lz4,
-        Some(RECOVERY | ZSTD) => Codec::Zstd,
-        Some(LZ4) => Codec::Lz4,
-        _ => Codec::Raw,
+    // All earlier screen protocols use LZ4, even with raw native output.
+    let (output, frames, copies, probes) = match protocol {
+        Some(HISTORY) => (Codec::ZstdHistory, Codec::Zstd, true, true),
+        Some(SCREEN_ZSTD) => (Codec::Zstd, Codec::Zstd, true, false),
+        Some(RECOVERY) => (Codec::Zstd, Codec::Lz4, true, false),
+        Some(ZSTD) => (Codec::Zstd, Codec::Lz4, false, false),
+        Some(LZ4) => (Codec::Lz4, Codec::Lz4, false, false),
+        _ => (Codec::Raw, Codec::Lz4, false, false),
     };
-    (
-        codec,
-        matches!(protocol, Some(HISTORY | SCREEN_ZSTD | RECOVERY)),
-    )
+    Features {
+        codec: if native { output } else { frames },
+        input_copies: copies,
+        output_copies: native && copies,
+        probes,
+    }
 }
 
 pub fn provider(require_pq: bool) -> Arc<CryptoProvider> {

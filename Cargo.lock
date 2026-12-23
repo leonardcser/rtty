@@ -970,6 +970,7 @@ dependencies = [
  "aws-lc-rs",
  "getrandom 0.4.4",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rtty-protocol",
  "rustls",

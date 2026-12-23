@@ -8,7 +8,7 @@ fn options() -> Options {
     }
 }
 
-async fn listener() -> (Listener, Ticket) {
+pub async fn listener() -> (Listener, Ticket) {
     let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let mut bytes = vec![];
     listener.bootstrap(&mut bytes).unwrap();
@@ -26,7 +26,7 @@ async fn automatic_ports_share_the_mosh_range_but_explicit_ports_are_exact() {
     assert!(Listener::bind(a.address).is_err());
 }
 
-fn native_options() -> Options {
+pub fn native_options() -> Options {
     Options {
         mode: Mode::Native {
             term: "xterm".into(),
@@ -55,8 +55,13 @@ async fn legacy_servers_use_their_negotiated_codec_without_recovery() {
         let (_input, mut replies) = client.unwrap().split();
         let (mut server, _) = accepted.unwrap();
         assert_eq!(
-            security::negotiated(&server.output.conn, true),
-            (codec, false)
+            security::negotiated(&server.output.link.conn, true),
+            security::Features {
+                codec,
+                input_copies: false,
+                output_copies: false,
+                probes: false,
+            }
         );
         server.output.write(vec![42; 192]).await.unwrap();
         server.output.finish(7).await.unwrap();
@@ -105,7 +110,12 @@ async fn native_recv_fills_gaps_before_the_stream_and_ignores_duplicates() {
     // then catches up and delivers one message that has no copy.
     for (id, byte) in [(1u64, b'b'), (0, b'a'), (1, b'b')] {
         let packet = encode(&(id, Reply::Output(vec![byte]))).unwrap();
-        server.output.conn.send_datagram(packet.into()).unwrap();
+        server
+            .output
+            .link
+            .conn
+            .send_datagram(packet.into())
+            .unwrap();
     }
     timeout(Duration::from_secs(2), async {
         for byte in b"ab" {
@@ -165,6 +175,8 @@ async fn hybrid_session_authenticates_and_delivers_input() {
     assert!(matches!(server.output.encoder, Encoder::Zstd(_)));
     let (mut session, writer) = server.start();
     let task = tokio::spawn(writer);
+    // A probe is not a screen update.
+    session.link.conn.send_datagram(Vec::new().into()).unwrap();
     client.send(Event::Input(vec![0, 1, 255])).await.unwrap();
     assert_eq!(
         session.events.recv().await.unwrap(),

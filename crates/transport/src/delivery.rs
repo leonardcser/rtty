@@ -1,7 +1,7 @@
 //! Ordered messages over one reliable stream. On lossy paths a datagram can
 //! deliver a small message before QUIC notices the loss and retransmits.
 //! The stream always carries every message, and each is delivered once.
-use crate::{framing, stream_error};
+use crate::{framing, outage::Link, stream_error};
 use anyhow::Result;
 use quinn::{Connection, RecvStream, SendStream};
 use rtty_protocol::{decode, encode, encode_framed};
@@ -26,6 +26,7 @@ pub struct Sender {
     stream: SendStream,
     next: u64,
     copies: Option<Copies>,
+    link: Link,
 }
 
 struct Copies {
@@ -47,8 +48,9 @@ impl Copies {
 }
 
 impl Sender {
-    pub fn new(stream: SendStream, copy_to: Option<Connection>) -> Self {
-        let copies = copy_to.map(|conn| {
+    pub fn new(stream: SendStream, link: Link, copies: bool) -> Self {
+        let copies = copies.then(|| {
+            let conn = link.conn.clone();
             let (tx, mut rx) = mpsc::channel::<(Instant, Vec<u8>)>(PENDING);
             let copies = Copies {
                 conn: conn.clone(),
@@ -69,6 +71,7 @@ impl Sender {
             stream,
             next: 0,
             copies,
+            link,
         }
     }
 
@@ -88,6 +91,7 @@ impl Sender {
         } else {
             self.stream.write_chunk(framed.into()).await?;
         }
+        self.link.sent();
         Ok(())
     }
 
@@ -128,7 +132,7 @@ impl<T> Order<T> {
 pub fn receive<T: DeserializeOwned + Send + 'static>(
     mut stream: RecvStream,
     max: usize,
-    conn: Connection,
+    link: Link,
     copies: bool,
 ) -> mpsc::Receiver<Result<T>> {
     let (tx, rx) = mpsc::channel(8);
@@ -147,13 +151,13 @@ pub fn receive<T: DeserializeOwned + Send + 'static>(
                         match message {
                             Ok(message) => order.insert(index, message),
                             Err(error) => {
-                                let _ = tx.send(Err(stream_error(&conn, error))).await;
+                                let _ = tx.send(Err(stream_error(&link.conn, error))).await;
                                 return;
                             }
                         }
                         true
                     }
-                    Ok(packet) = conn.read_datagram(), if copies => {
+                    Ok(packet) = link.read_datagram(), if copies => {
                         if let Ok((id, message)) = decode(&packet) {
                             order.insert(id, message);
                         }

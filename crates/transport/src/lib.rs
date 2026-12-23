@@ -1,11 +1,13 @@
 //! Single-use SSH bootstrap followed by an authenticated QUIC session.
 mod delivery;
 mod framing;
+mod outage;
 mod roaming;
 mod security;
 use anyhow::{Context, Result, ensure};
 use delivery::Sender;
-use quinn::{Connection, Endpoint, TransportConfig};
+use outage::{Link, Outage};
+use quinn::{Connection, ConnectionError, Endpoint, TransportConfig};
 use rtty_protocol::{
     Decoder, Encoder, Event, Frame, Hello, MAX_CONTROL, MAX_PACKET, Mode, Options, Reply, Ticket,
     VERSION, decode, encode,
@@ -22,27 +24,30 @@ const TIMEOUT: Duration = Duration::from_secs(12);
 
 const DEFAULT_IDLE: Duration = Duration::from_secs(15 * 60);
 
-fn settings(idle: Duration) -> Arc<TransportConfig> {
+fn settings(idle: Duration, outage: &Outage) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     cfg.keep_alive_interval(Some(Duration::from_secs(2)))
         .max_idle_timeout(Some(idle.try_into().expect("valid QUIC timeout")))
         .max_concurrent_uni_streams(0u8.into())
         .max_concurrent_bidi_streams(1u8.into())
         .datagram_send_buffer_size(4096)
-        .send_window(256 * 1024);
+        .send_window(256 * 1024)
+        .congestion_controller_factory(Arc::new(outage.clone()));
     Arc::new(cfg)
 }
 
 pub struct Listener {
     endpoint: Endpoint,
     ticket: Ticket,
+    outage: Outage,
 }
 
 impl Listener {
     /// Port zero selects a free port in the standard Mosh UDP range.
     pub fn bind(mut address: SocketAddr) -> Result<Self> {
         let (mut config, certificate) = security::server_config(security::provider(false))?;
-        config.transport_config(settings(DEFAULT_IDLE));
+        let outage = Outage::default();
+        config.transport_config(settings(DEFAULT_IDLE, &outage));
         let automatic = address.port() == 0;
         let mut ports = 60000..=61000;
         // Bind directly so concurrent sessions cannot claim the same free port.
@@ -64,7 +69,11 @@ impl Listener {
             certificate,
             token,
         };
-        Ok(Self { endpoint, ticket })
+        Ok(Self {
+            endpoint,
+            ticket,
+            outage,
+        })
     }
 
     /// Only write this to a private local pipe or authenticated SSH stdout.
@@ -92,15 +101,16 @@ impl Listener {
             let proof = security::proof(&conn, &self.ticket.token, b"server")?;
             framing::write(&mut send, &proof).await?;
             let native = matches!(hello.options.mode, Mode::Native { .. });
-            let (codec, recovery) = security::negotiated(&conn, native);
-            let events = delivery::receive(recv, MAX_CONTROL, conn.clone(), recovery);
+            let features = security::negotiated(&conn, native);
+            let link = Link::new(conn, self.outage, features.probes);
+            let events = delivery::receive(recv, MAX_CONTROL, link.clone(), features.input_copies);
             let server = Server {
                 events: Events(events),
                 output: Output {
                     _endpoint: self.endpoint,
-                    encoder: codec.encoder()?,
-                    send: Sender::new(send, (native && recovery).then(|| conn.clone())),
-                    conn,
+                    encoder: features.codec.encoder()?,
+                    send: Sender::new(send, link.clone(), features.output_copies),
+                    link,
                     next_window_check: std::time::Instant::now(),
                 },
             };
@@ -132,18 +142,18 @@ pub struct Replies {
     rx: mpsc::Receiver<Result<Reply>>,
     decoder: Decoder,
     // In native mode delivery owns the datagram queue.
-    screen: Option<Connection>,
+    screen: Option<Link>,
 }
 
 impl Replies {
     /// Safe to cancel: a reply is either returned or left in the queue.
     pub async fn recv(&mut self) -> Result<Reply> {
         let reliable = async { self.rx.recv().await.context("reply stream closed")? };
-        let reply = if let Some(conn) = &self.screen {
+        let reply = if let Some(link) = &self.screen {
             tokio::select! {
                 message = reliable => message?,
                 // Drain buffered reliable output, including Exit, after QUIC closes.
-                Ok(packet) = conn.read_datagram() => Reply::Frame(decode(&packet)?),
+                Ok(packet) = link.read_datagram() => Reply::Frame(decode(&packet)?),
             }
         } else {
             reliable.await?
@@ -183,9 +193,7 @@ fn stream_error(conn: &Connection, error: anyhow::Error) -> anyhow::Error {
     // A server that expired first no longer knows the session and resets it.
     match conn.close_reason() {
         Some(
-            quinn::ConnectionError::TimedOut
-            | quinn::ConnectionError::LocallyClosed
-            | quinn::ConnectionError::Reset,
+            ConnectionError::TimedOut | ConnectionError::LocallyClosed | ConnectionError::Reset,
         ) => error.context(SessionExpired),
         _ => error,
     }
@@ -229,14 +237,15 @@ impl Client {
             let endpoint = Endpoint::client(bind.parse()?)?;
             let mut config =
                 security::client_config(ticket.certificate, security::provider(require_pq))?;
-            config.transport_config(settings(idle));
+            let outage = Outage::default();
+            config.transport_config(settings(idle, &outage));
             let connecting = endpoint.connect_with(config, ticket.address, security::NAME)?;
             let conn = timeout(Duration::from_secs(5), connecting)
                 .await
                 .map_err(|_| QuicTimeout)??;
             let native = matches!(options.mode, Mode::Native { .. });
-            let (codec, recovery) = security::negotiated(&conn, native);
-            let decoder = codec.decoder()?;
+            let features = security::negotiated(&conn, native);
+            let decoder = features.codec.decoder()?;
             let (mut send, mut recv) = conn.open_bi().await?;
             let proof = security::proof(&conn, &ticket.token, b"client")?;
             framing::write(
@@ -254,7 +263,8 @@ impl Client {
                 bool::from(reply.ct_eq(&expected)),
                 "server authentication failed"
             );
-            let replies = delivery::receive(recv, MAX_PACKET, conn.clone(), native && recovery);
+            let link = Link::new(conn.clone(), outage, features.probes);
+            let replies = delivery::receive(recv, MAX_PACKET, link.clone(), features.output_copies);
             tokio::spawn(roaming::monitor(
                 endpoint.clone(),
                 conn.clone(),
@@ -265,11 +275,11 @@ impl Client {
                 replies: Replies {
                     rx: replies,
                     decoder,
-                    screen: (!native).then(|| conn.clone()),
+                    screen: (!native).then(|| link.clone()),
                 },
                 input: ClientInput {
                     _endpoint: endpoint,
-                    send: Sender::new(send, recovery.then(|| conn.clone())),
+                    send: Sender::new(send, link, features.input_copies),
                     conn,
                 },
             })
@@ -328,7 +338,7 @@ impl Events {
 
 pub struct Output {
     _endpoint: Endpoint,
-    conn: Connection,
+    link: Link,
     send: Sender,
     encoder: Encoder,
     next_window_check: std::time::Instant,
@@ -341,7 +351,7 @@ struct Reliable {
 }
 
 pub struct Session {
-    conn: Connection,
+    link: Link,
     pub events: Events,
     latest: watch::Sender<Option<Reliable>>,
     encoder: Encoder,
@@ -353,8 +363,9 @@ impl Output {
         // the next write. Excess backlog delays echoes behind stale redraws.
         let now = std::time::Instant::now();
         if now >= self.next_window_check {
-            let window = self.conn.stats().path.cwnd;
-            self.conn
+            let window = self.link.conn.stats().path.cwnd;
+            self.link
+                .conn
                 .set_send_window((window + 4096).clamp(12 * 1024, 1024 * 1024));
             self.next_window_check = now + Duration::from_millis(25);
         }
@@ -377,7 +388,7 @@ impl Server {
     pub fn start(mut self) -> (Session, impl Future<Output = Result<()>>) {
         let (latest, mut rx) = watch::channel(None::<Reliable>);
         let session = Session {
-            conn: self.output.conn.clone(),
+            link: self.output.link.clone(),
             events: self.events,
             encoder: std::mem::replace(&mut self.output.encoder, Encoder::Raw),
             latest,
@@ -399,15 +410,15 @@ impl Server {
 
 impl Session {
     pub fn retry_delay(&self) -> Duration {
-        (self.conn.rtt() * 2).clamp(Duration::from_millis(80), Duration::from_secs(1))
+        (self.link.conn.rtt() * 2).clamp(Duration::from_millis(80), Duration::from_secs(1))
     }
     /// True when the update may be lost and needs an idle repair timer.
     pub fn publish(&mut self, mut frame: Frame, exit: Option<u32>) -> Result<bool> {
         frame.compress(&mut self.encoder);
         if frame.base != 0 && exit.is_none() {
             let bytes = encode(&frame)?;
-            if bytes.len() <= self.conn.max_datagram_size().unwrap_or(0) {
-                self.conn.send_datagram(bytes.into())?;
+            if bytes.len() <= self.link.conn.max_datagram_size().unwrap_or(0) {
+                self.link.send_datagram(bytes)?;
                 return Ok(true);
             }
         }

@@ -53,138 +53,167 @@ pub async fn monitor(endpoint: Endpoint, connection: Connection, bind: SocketAdd
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Client, Listener, read_ticket};
-    use rtty_protocol::{Event, Mode, Options, Reply, Size};
-    use tokio::time::timeout;
+    use crate::{
+        Client, Server,
+        tests::{listener, native_options},
+    };
+    use rtty_protocol::{Event, Reply};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    };
+    use tokio::{
+        net::UdpSocket,
+        sync::Notify,
+        time::{Instant, timeout},
+    };
+
+    /// Forwards packets between one client and the server, unless blocked.
+    struct Relay {
+        address: SocketAddr,
+        blocked: Arc<AtomicBool>,
+        /// Notified when a packet from the client is dropped
+        dropped: Arc<Notify>,
+    }
+
+    impl Relay {
+        async fn start(server: SocketAddr) -> Self {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = socket.local_addr().unwrap();
+            let blocked = Arc::new(AtomicBool::new(false));
+            let dropped = Arc::new(Notify::new());
+            let (block, notify) = (blocked.clone(), dropped.clone());
+            tokio::spawn(async move {
+                let mut buf = [0; 65536];
+                let mut client = None;
+                loop {
+                    let (n, source) = socket.recv_from(&mut buf).await.unwrap();
+                    let from_server = source == server;
+                    if block.load(Relaxed) {
+                        if !from_server {
+                            notify.notify_one();
+                        }
+                        continue;
+                    }
+                    let to = if from_server {
+                        client.unwrap()
+                    } else {
+                        client = Some(source);
+                        server
+                    };
+                    socket.send_to(&buf[..n], to).await.unwrap();
+                }
+            });
+            Self {
+                address,
+                blocked,
+                dropped,
+            }
+        }
+
+        fn block(&self, blocked: bool) {
+            self.blocked.store(blocked, Relaxed);
+        }
+    }
+
+    async fn relayed_session(idle: Duration) -> (Relay, Client, Server) {
+        let (listener, mut ticket) = listener().await;
+        let relay = Relay::start(ticket.address).await;
+        ticket.address = relay.address;
+        let (client, accepted) = tokio::join!(
+            Client::connect_with_idle(ticket, native_options(), false, idle),
+            listener.accept()
+        );
+        (relay, client.unwrap(), accepted.unwrap().0)
+    }
+
+    async fn assert_expired(client: &mut Client) {
+        let reply = timeout(Duration::from_secs(5), client.recv()).await;
+        let error = reply.unwrap().err().expect("session must expire");
+        assert!(error.is::<crate::SessionExpired>(), "{error:#}");
+    }
 
     #[tokio::test]
     async fn blackholed_input_is_recovered_exactly_once() {
-        relayed_session(crate::DEFAULT_IDLE, Outage::Brief).await;
+        let (relay, mut client, mut server) = relayed_session(crate::DEFAULT_IDLE).await;
+        let key = |text: &[u8]| Event::Input(text.to_vec());
+        timeout(Duration::from_secs(5), async {
+            relay.block(true);
+            client.send(key(b"first")).await.unwrap();
+            relay.dropped.notified().await;
+            relay.block(false);
+            client.send(key(b"second")).await.unwrap();
+            assert_eq!(server.events.recv().await.unwrap(), key(b"first"));
+            assert_eq!(server.events.recv().await.unwrap(), key(b"second"));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_output_resumes_soon_after_an_outage() {
+        let (relay, mut client, mut server) = relayed_session(crate::DEFAULT_IDLE).await;
+        tokio::spawn(async move {
+            // Incompressible, so that the congestion window fills up.
+            let mut noise = vec![0; 8192];
+            loop {
+                ::aws_lc_rs::rand::fill(&mut noise).unwrap();
+                if server.output.write(noise.clone()).await.is_err() {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        });
+        for _ in 0..20 {
+            client.recv().await.unwrap();
+        }
+        relay.block(true);
+        // Output that had already arrived ends well before the outage does.
+        let outage = async { while client.recv().await.is_ok() {} };
+        timeout(Duration::from_millis(2500), outage)
+            .await
+            .unwrap_err();
+        relay.block(false);
+        let restored = Instant::now();
+        client.recv().await.unwrap();
+        let freeze = restored.elapsed();
+        assert!(freeze < Duration::from_millis(700), "froze for {freeze:?}");
     }
 
     #[tokio::test]
     async fn silent_path_reports_session_expiry() {
-        relayed_session(Duration::from_secs(1), Outage::Permanent).await;
+        let (relay, mut client, _server) = relayed_session(Duration::from_secs(1)).await;
+        relay.block(true);
+        assert_expired(&mut client).await;
     }
 
     #[tokio::test]
     async fn returning_to_a_server_that_gave_up_reports_session_expiry() {
-        relayed_session(crate::DEFAULT_IDLE, Outage::OutlastsServer).await;
-    }
-
-    enum Outage {
-        Brief,
-        Permanent,
-        /// The server drops the session, but still answers on its port.
-        OutlastsServer,
-    }
-
-    async fn relayed_session(idle: Duration, outage: Outage) {
-        use tokio::{net::UdpSocket, sync::oneshot};
-        let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let mut buf = Vec::new();
-        listener.bootstrap(&mut buf).unwrap();
-        let mut ticket = read_ticket(&mut buf.as_slice()).await.unwrap();
-        let server_addr = ticket.address;
-        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        ticket.address = relay.local_addr().unwrap();
-        let (pause, mut pause_rx) = oneshot::channel();
-        let (paused, paused_rx) = oneshot::channel();
-        let (dropped, dropped_rx) = oneshot::channel();
-        let (resume, mut resume_rx) = oneshot::channel();
-        let proxy = tokio::spawn(async move {
-            let mut buf = [0; 65536];
-            let mut peer = None;
-            let mut blocked = false;
-            let mut paused = Some(paused);
-            let mut dropped = Some(dropped);
-            loop {
-                tokio::select! {
-                    _=&mut pause_rx, if paused.is_some()=>{
-                        blocked=true;
-                        paused.take().unwrap().send(()).unwrap();
-                    }
-                    _=&mut resume_rx, if blocked=>blocked=false,
-                    packet=relay.recv_from(&mut buf)=>{
-                        let (n,source)=packet.unwrap();
-                        if blocked {
-                            if source!=server_addr && let Some(signal)=dropped.take(){signal.send(()).unwrap();}
-                            continue;
-                        }
-                        let to=if source==server_addr {peer.unwrap()} else {peer=Some(source);server_addr};
-                        relay.send_to(&buf[..n],to).await.unwrap();
-                    }
-                }
-            }
-        });
-        let options = Options {
-            size: Size::new(80, 24).unwrap(),
-            mode: Mode::Screen { fps: 60 },
-            command: vec![],
-        };
-        let (client, accepted) = tokio::join!(
-            Client::connect_with_idle(ticket, options, false, idle),
-            listener.accept()
-        );
-        let mut client = client.unwrap();
-        let (mut server, _) = accepted.unwrap();
-        timeout(Duration::from_secs(5), async {
-            pause.send(()).unwrap();
-            paused_rx.await.unwrap();
-            if !matches!(outage, Outage::Brief) {
-                if matches!(outage, Outage::OutlastsServer) {
-                    server.output.conn.close(0u8.into(), b"");
-                    server.output._endpoint.wait_idle().await;
-                    resume.send(()).unwrap();
-                    client.send(Event::Input(b"late".to_vec())).await.unwrap();
-                }
-                let err = client.recv().await.err().expect("session must expire");
-                assert!(err.is::<crate::SessionExpired>(), "{err:#}");
-                return;
-            }
-            client.send(Event::Input(b"first".to_vec())).await.unwrap();
-            dropped_rx.await.unwrap();
-            resume.send(()).unwrap();
-            client.send(Event::Input(b"second".to_vec())).await.unwrap();
-            assert_eq!(
-                server.events.recv().await.unwrap(),
-                Event::Input(b"first".to_vec())
-            );
-            assert_eq!(
-                server.events.recv().await.unwrap(),
-                Event::Input(b"second".to_vec())
-            );
-        })
-        .await
-        .unwrap();
-        proxy.abort();
+        let (relay, mut client, server) = relayed_session(crate::DEFAULT_IDLE).await;
+        relay.block(true);
+        // The server drops the session, but still answers on its port.
+        server.output.link.conn.close(0u8.into(), b"");
+        server.output._endpoint.wait_idle().await;
+        relay.block(false);
+        client.send(Event::Input(b"late".to_vec())).await.unwrap();
+        assert_expired(&mut client).await;
     }
 
     #[tokio::test]
     async fn migrated_path_keeps_the_authenticated_stream_and_input_order() {
-        let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let mut buf = Vec::new();
-        listener.bootstrap(&mut buf).unwrap();
-        let ticket = read_ticket(&mut buf.as_slice()).await.unwrap();
-        let options = Options {
-            size: Size::new(80, 24).unwrap(),
-            mode: Mode::Native {
-                term: "xterm".into(),
-                colorterm: String::new(),
-            },
-            command: vec![],
-        };
-        let (client, session) = tokio::join!(Client::connect(ticket, options), listener.accept());
+        let (listener, ticket) = listener().await;
+        let (client, session) =
+            tokio::join!(Client::connect(ticket, native_options()), listener.accept());
         let mut client = client.unwrap();
         let (mut server, _) = session.unwrap();
-        let initial = server.output.conn.remote_address();
+        let initial = server.output.link.conn.remote_address();
         timeout(Duration::from_secs(5), async {
             client.send(Event::Input(vec![1])).await.unwrap();
             assert_eq!(server.events.recv().await.unwrap(), Event::Input(vec![1]));
             rebind(&client.input._endpoint, "127.0.0.1:0".parse().unwrap()).unwrap();
             client.send(Event::Input(vec![2])).await.unwrap();
             assert_eq!(server.events.recv().await.unwrap(), Event::Input(vec![2]));
-            assert_ne!(server.output.conn.remote_address(), initial);
+            assert_ne!(server.output.link.conn.remote_address(), initial);
             server.output.write(b"ok".to_vec()).await.unwrap();
             assert!(matches!(client.recv().await.unwrap(),Reply::Output(bytes) if bytes==b"ok"));
         })
