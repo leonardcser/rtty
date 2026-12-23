@@ -129,7 +129,7 @@ async fn full_color_burst_larger_than_the_send_window_arrives_intact() {
         tokio::join!(Client::connect(ticket, native_options()), server.accept());
     let mut client = client.unwrap();
     let (mut server, _) = accepted.unwrap();
-    assert!(matches!(server.output.encoder, Encoder::Zstd(_)));
+    assert!(matches!(server.output.encoder, Encoder::ZstdHistory(_)));
     let bytes = b"\x1b[38;2;127;1;255mA".repeat(6000);
     let color = b"\x1b[38;2;127;1;255mA".repeat(500);
     let send = async {

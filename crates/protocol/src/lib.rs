@@ -1,7 +1,11 @@
 //! Versioned bootstrap, ordered client events and independently decodable updates.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{net::SocketAddr, num::NonZeroU16};
+use std::{io::Write, net::SocketAddr, num::NonZeroU16};
+use zstd::stream::{
+    raw::{self, DParameter, InBuffer, Operation, OutBuffer},
+    write,
+};
 
 pub const VERSION: u16 = 1;
 pub const MAX_INPUT: usize = 8192;
@@ -116,7 +120,7 @@ pub enum Reply {
     },
 }
 
-// Each block is one PTY read. Never wait for more output or retain a dictionary.
+/// The largest piece of output that is compressed.
 pub const MAX_BLOCK: usize = 16 * 1024;
 
 /// Negotiated once by TLS, not repeated in each compressed reply.
@@ -124,20 +128,27 @@ pub const MAX_BLOCK: usize = 16 * 1024;
 pub enum Codec {
     Raw,
     Lz4,
+    /// Independent blocks, for updates that may be lost or skipped
     Zstd,
+    /// One continuous stream, for ordered output
+    ZstdHistory,
 }
 
-// One bulk context per direction. Blocks share scratch space, not history.
+// Redraws repeat themselves within a few screens. Both ends keep this much.
+const HISTORY_LOG: u32 = 16;
+
 pub enum Encoder {
     Raw,
     Lz4,
     Zstd(zstd::bulk::Compressor<'static>),
+    ZstdHistory(write::Encoder<'static, Vec<u8>>),
 }
 
 pub enum Decoder {
     Raw,
     Lz4,
     Zstd(zstd::bulk::Decompressor<'static>),
+    ZstdHistory(raw::Decoder<'static>),
 }
 
 impl Codec {
@@ -146,6 +157,11 @@ impl Codec {
             Self::Raw => Encoder::Raw,
             Self::Lz4 => Encoder::Lz4,
             Self::Zstd => Encoder::Zstd(zstd::bulk::Compressor::new(1)?),
+            Self::ZstdHistory => {
+                let mut encoder = write::Encoder::new(Vec::new(), 1)?;
+                encoder.window_log(HISTORY_LOG)?;
+                Encoder::ZstdHistory(encoder)
+            }
         })
     }
 
@@ -154,6 +170,11 @@ impl Codec {
             Self::Raw => Decoder::Raw,
             Self::Lz4 => Decoder::Lz4,
             Self::Zstd => Decoder::Zstd(zstd::bulk::Decompressor::new()?),
+            Self::ZstdHistory => {
+                let mut decoder = raw::Decoder::new()?;
+                decoder.set_parameter(DParameter::WindowLogMax(HISTORY_LOG))?;
+                Decoder::ZstdHistory(decoder)
+            }
         })
     }
 }
@@ -161,23 +182,35 @@ impl Codec {
 impl Encoder {
     fn compress(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
         match self {
-            Self::Raw => None,
+            Self::Raw | Self::ZstdHistory(_) => None,
             Self::Lz4 => Some(lz4_flex::compress(bytes)),
             Self::Zstd(encoder) => encoder.compress(bytes).ok(),
         }
     }
 
-    pub fn output(&mut self, bytes: Vec<u8>) -> Reply {
-        if !(192..=MAX_BLOCK).contains(&bytes.len()) {
-            return Reply::Output(bytes);
-        }
-        match self.compress(&bytes) {
-            Some(payload) if payload.len() + 4 < bytes.len() => Reply::Compressed {
+    pub fn output(&mut self, bytes: Vec<u8>) -> Result<Reply> {
+        let fits = |smallest| (smallest..=MAX_BLOCK).contains(&bytes.len());
+        let payload = match self {
+            // History pays off sooner. Literal blocks stay out of it on both ends.
+            Self::ZstdHistory(encoder) if fits(24) => {
+                encoder.write_all(&bytes)?;
+                // End the block, so that the peer can show it at once.
+                encoder.flush()?;
+                Some(std::mem::take(encoder.get_mut()))
+            }
+            _ if fits(192) => {
+                let payload = self.compress(&bytes);
+                payload.filter(|payload| payload.len() + 4 < bytes.len())
+            }
+            _ => None,
+        };
+        Ok(match payload {
+            Some(payload) => Reply::Compressed {
                 raw_len: bytes.len() as u32,
                 payload,
             },
-            _ => Reply::Output(bytes),
-        }
+            None => Reply::Output(bytes),
+        })
     }
 }
 
@@ -201,11 +234,27 @@ impl Decoder {
 
     fn unpack(&mut self, payload: &[u8], raw_len: u32, limit: usize) -> Result<Vec<u8>> {
         let len = raw_len as usize;
+        // Within a stream, a block that does not compress grows slightly.
         ensure!(
-            payload.len() < len && len <= limit,
+            len <= limit && (payload.len() < len || matches!(self, Self::ZstdHistory(_))),
             "invalid compressed size"
         );
         let bytes = match self {
+            Self::ZstdHistory(decoder) => {
+                // One spare byte, so that an oversized block is noticed.
+                let mut bytes = Vec::with_capacity(len + 1);
+                let mut input = InBuffer::around(payload);
+                let mut output = OutBuffer::around(&mut bytes);
+                while input.pos() < payload.len() {
+                    let before = (input.pos(), output.pos());
+                    decoder.run(&mut input, &mut output)?;
+                    ensure!(
+                        before != (input.pos(), output.pos()),
+                        "invalid compressed block"
+                    );
+                }
+                bytes
+            }
             Self::Raw => anyhow::bail!("compression not negotiated"),
             Self::Lz4 => lz4_flex::decompress(payload, len)?,
             Self::Zstd(decoder) => {

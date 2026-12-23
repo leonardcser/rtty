@@ -12,6 +12,7 @@ use rustls::{
 use std::sync::Arc;
 
 pub const NAME: &str = "rtty.invalid";
+const HISTORY: &[u8] = b"rtty/1-zstd-history";
 const SCREEN_ZSTD: &[u8] = b"rtty/1-zstd-recovery-screen";
 const RECOVERY: &[u8] = b"rtty/1-zstd-recovery";
 const ZSTD: &[u8] = b"rtty/1-zstd";
@@ -19,6 +20,7 @@ const LZ4: &[u8] = b"rtty/1-lz4";
 
 fn protocols() -> Vec<Vec<u8>> {
     vec![
+        HISTORY.to_vec(),
         SCREEN_ZSTD.to_vec(),
         RECOVERY.to_vec(),
         ZSTD.to_vec(),
@@ -35,14 +37,18 @@ pub fn negotiated(conn: &Connection, native: bool) -> (Codec, bool) {
         .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
     let protocol = handshake.as_ref().and_then(|data| data.protocol.as_deref());
     let codec = match protocol {
-        Some(SCREEN_ZSTD) => Codec::Zstd,
+        Some(HISTORY) if native => Codec::ZstdHistory,
+        Some(HISTORY | SCREEN_ZSTD) => Codec::Zstd,
         // All earlier screen protocols use LZ4, even with raw native output.
         _ if !native => Codec::Lz4,
         Some(RECOVERY | ZSTD) => Codec::Zstd,
         Some(LZ4) => Codec::Lz4,
         _ => Codec::Raw,
     };
-    (codec, matches!(protocol, Some(SCREEN_ZSTD | RECOVERY)))
+    (
+        codec,
+        matches!(protocol, Some(HISTORY | SCREEN_ZSTD | RECOVERY)),
+    )
 }
 
 pub fn provider(require_pq: bool) -> Arc<CryptoProvider> {

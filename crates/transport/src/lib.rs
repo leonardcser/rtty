@@ -361,7 +361,7 @@ impl Output {
         self.send.send(&reply).await
     }
     pub async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
-        let reply = self.encoder.output(bytes);
+        let reply = self.encoder.output(bytes)?;
         self.send(reply).await
     }
     pub async fn finish(mut self, code: u32) -> Result<()> {
