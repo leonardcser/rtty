@@ -59,15 +59,27 @@ mod tests {
 
     #[tokio::test]
     async fn blackholed_input_is_recovered_exactly_once() {
-        relayed_session(crate::DEFAULT_IDLE, false).await;
+        relayed_session(crate::DEFAULT_IDLE, Outage::Brief).await;
     }
 
     #[tokio::test]
     async fn silent_path_reports_session_expiry() {
-        relayed_session(Duration::from_secs(1), true).await;
+        relayed_session(Duration::from_secs(1), Outage::Permanent).await;
     }
 
-    async fn relayed_session(idle: Duration, expire: bool) {
+    #[tokio::test]
+    async fn returning_to_a_server_that_gave_up_reports_session_expiry() {
+        relayed_session(crate::DEFAULT_IDLE, Outage::OutlastsServer).await;
+    }
+
+    enum Outage {
+        Brief,
+        Permanent,
+        /// The server drops the session, but still answers on its port.
+        OutlastsServer,
+    }
+
+    async fn relayed_session(idle: Duration, outage: Outage) {
         use tokio::{net::UdpSocket, sync::oneshot};
         let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let mut buf = Vec::new();
@@ -119,12 +131,14 @@ mod tests {
         timeout(Duration::from_secs(5), async {
             pause.send(()).unwrap();
             paused_rx.await.unwrap();
-            if expire {
-                let err = client
-                    .recv()
-                    .await
-                    .err()
-                    .expect("silent path must time out");
+            if !matches!(outage, Outage::Brief) {
+                if matches!(outage, Outage::OutlastsServer) {
+                    server.output.conn.close(0u8.into(), b"");
+                    server.output._endpoint.wait_idle().await;
+                    resume.send(()).unwrap();
+                    client.send(Event::Input(b"late".to_vec())).await.unwrap();
+                }
+                let err = client.recv().await.err().expect("session must expire");
                 assert!(err.is::<crate::SessionExpired>(), "{err:#}");
                 return;
             }

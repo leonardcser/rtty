@@ -180,10 +180,13 @@ impl std::fmt::Display for SessionExpired {
 fn stream_error(conn: &Connection, error: anyhow::Error) -> anyhow::Error {
     // The roaming monitor closes locally on expiry during suspend. On an
     // intentional disconnect the caller discards the reader's final error.
+    // A server that expired first no longer knows the session and resets it.
     match conn.close_reason() {
-        Some(quinn::ConnectionError::TimedOut | quinn::ConnectionError::LocallyClosed) => {
-            error.context(SessionExpired)
-        }
+        Some(
+            quinn::ConnectionError::TimedOut
+            | quinn::ConnectionError::LocallyClosed
+            | quinn::ConnectionError::Reset,
+        ) => error.context(SessionExpired),
         _ => error,
     }
 }
