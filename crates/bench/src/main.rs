@@ -5,7 +5,7 @@ mod workload;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use client::Client;
-use std::{fs::File, io::Write, path::PathBuf};
+use std::{fs::File, io::Write, path::PathBuf, time::Duration};
 use workload::Workload;
 
 #[derive(Parser)]
@@ -25,6 +25,9 @@ struct Args {
     /// Keys per second, sent without waiting for replies
     #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=120))]
     rate: u32,
+    /// Extra seconds after the first key, for example to sit out an outage
+    #[arg(long, default_value_t = 0)]
+    pause: u64,
     /// CSV: client,key,ms. Key 0 is launch to ready, or "failed" for a failed run.
     #[arg(long, value_name = "CSV")]
     log: Option<PathBuf>,
@@ -48,7 +51,10 @@ fn main() -> Result<()> {
     for client in &args.clients {
         let result = client
             .command(args.host.as_deref(), args.workload, args.keys)
-            .and_then(|cmd| measure::run(cmd, &*workload, args.keys, args.rate));
+            .and_then(|cmd| {
+                let pause = Duration::from_secs(args.pause);
+                measure::run(cmd, &*workload, args.keys, args.rate, pause)
+            });
         let value = client.to_possible_value().context("missing client name")?;
         let name = value.get_name();
         match result {

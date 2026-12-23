@@ -1,5 +1,5 @@
 //! Typing at a shell prompt. Echo predicted by the client counts as visible.
-use super::Run;
+use super::{Run, letter};
 use anyhow::{Result, ensure};
 use std::process::Command;
 
@@ -25,8 +25,7 @@ impl Run for Typing {
     }
 
     fn key(&self, n: u32) -> &[u8] {
-        let index = (n % 26) as usize;
-        &b"abcdefghijklmnopqrstuvwxyz"[index..=index]
+        letter(n)
     }
 
     fn visible(&self, screen: &vt100::Screen) -> Option<u32> {

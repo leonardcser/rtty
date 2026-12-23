@@ -76,16 +76,14 @@ Median times on a fast network (100 Mbps, 10 ms round trip) and a poor one
 | Typing                |     20 ms | 20 ms | 10 ms |    148 ms | 0.1 ms | 100 ms |
 | Neovim, line by line  |     20 ms | 23 ms | 11 ms |    152 ms | 149 ms | 103 ms |
 | Neovim, page by page  |     21 ms | 24 ms | 12 ms |     5.0 s | 141 ms | 137 ms |
-| Typing, busy screen   |     23 ms | 41 ms | 10 ms |      18 s |    n/a | 696 ms |
 
 Mosh predicts typing before the server replies. With experimental `--predict`,
 RTTY also showed typed characters in 0.1 ms at the Bash prompt on the poor
 network. That measures local display, not a faster server response.
 
 Measured with OpenSSH 10.6p2, Mosh 1.4.0 and RTTY 0.1.0, all with default
-settings. `n/a` means the test never detected a stable starting screen. See the
-[benchmark guide](benchmarks/README.md) for the method, more results and how
-to run it.
+settings. See the [benchmark guide](benchmarks/README.md) for the method, more
+results and how to run it.
 
 ## Security
 

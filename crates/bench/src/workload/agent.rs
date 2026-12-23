@@ -1,12 +1,11 @@
 //! Repeatable coding-agent UI, without a model or an external service. The
 //! transcript advances at 20 Hz while keys move the selected patch independently.
-use super::Run;
+use super::{Run, fullscreen::Fullscreen};
 use anyhow::Result;
 use std::{
-    io::{self, Read, Write},
-    sync::mpsc,
-    thread,
-    time::Duration,
+    io::{self, Write},
+    sync::mpsc::RecvTimeoutError,
+    time::{Duration, Instant},
 };
 
 pub struct Agent {
@@ -51,42 +50,26 @@ fn draw(out: &mut impl Write, selected: u32, tick: u32, full: bool, key: bool) -
 
 impl Run for Agent {
     fn serve(&self) -> Result<()> {
-        crossterm::terminal::enable_raw_mode()?;
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            for key in io::stdin().lock().bytes() {
-                let Ok(key) = key else { break };
-                if tx.send(key).is_err() || key == b'q' {
-                    break;
-                }
-            }
-        });
-        let mut out = io::BufWriter::new(io::stdout().lock());
-        write!(out, "\x1b[?1049h\x1b[?25l")?;
+        let Fullscreen { out, keys } = &mut Fullscreen::open(self.quit())?;
         let (mut selected, mut tick) = (0, 10);
-        draw(&mut out, selected, tick, true, true)?;
+        draw(out, selected, tick, true, true)?;
         let interval = Duration::from_millis(50);
-        let mut next = std::time::Instant::now() + interval;
+        let mut next = Instant::now() + interval;
         loop {
-            let key =
-                match rx.recv_timeout(next.saturating_duration_since(std::time::Instant::now())) {
-                    Ok(b'q') | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Ok(b'j') => {
-                        selected += 1;
-                        true
-                    }
-                    Ok(_) => continue,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        tick += 1;
-                        next = std::time::Instant::now() + interval;
-                        false
-                    }
-                };
-            draw(&mut out, selected, tick, self.repaint, key)?;
+            let key = match keys.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                Ok(_) => {
+                    selected += 1;
+                    true
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    tick += 1;
+                    next = Instant::now() + interval;
+                    false
+                }
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            };
+            draw(out, selected, tick, self.repaint, key)?;
         }
-        write!(out, "\x1b[?25h\x1b[?1049l")?;
-        out.flush()?;
-        Ok(crossterm::terminal::disable_raw_mode()?)
     }
     fn key(&self, _: u32) -> &[u8] {
         b"j"

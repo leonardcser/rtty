@@ -1,7 +1,7 @@
 //! Vary the amount of new content independently of the input rate.
-use super::Run;
+use super::{Run, fullscreen::Fullscreen};
 use anyhow::Result;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 
 pub struct Dashboard {
     pub mixed: bool,
@@ -38,19 +38,12 @@ impl Dashboard {
 }
 impl Run for Dashboard {
     fn serve(&self) -> Result<()> {
-        crossterm::terminal::enable_raw_mode()?;
-        let mut out = io::BufWriter::new(io::stdout().lock());
-        write!(out, "\x1b[?1049h\x1b[?25l")?;
-        self.draw(&mut out, 0)?;
-        for (key, n) in io::stdin().lock().bytes().zip(1..) {
-            if key? == b'q' {
-                break;
-            }
-            self.draw(&mut out, n)?;
+        let mut terminal = Fullscreen::open(self.quit())?;
+        self.draw(&mut terminal.out, 0)?;
+        for (_, n) in terminal.keys.iter().zip(1..) {
+            self.draw(&mut terminal.out, n)?;
         }
-        write!(out, "\x1b[?25h\x1b[?1049l")?;
-        out.flush()?;
-        Ok(crossterm::terminal::disable_raw_mode()?)
+        Ok(())
     }
     fn key(&self, _: u32) -> &[u8] {
         b"j"

@@ -4,6 +4,10 @@ The two useful levers were sending small recovery packets **only after loss**
 and keeping less stale output queued. Neither needs local prediction. Both
 preserve native mode's ordered byte stream.
 
+This study predates copying every key and
+[compression with history](../docs/how-it-works.md#compression). "Current" means
+the build at that time.
+
 ## Controlled comparison
 
 Four runs per cell with the same release benchmark and three RTTY builds:

@@ -62,6 +62,7 @@ fi
 
 mkdir -p /run/sshd
 on "$server" /usr/sbin/sshd
+first_key() { until [[ -f $RTTY_BENCH_START ]]; do sleep .005; done; }
 # Optional downlink changes: seconds since the previous event and new kbit/s.
 # Use one client so the start marker identifies a single navigation burst.
 if [[ -n ${RATES:-} ]]; then
@@ -71,7 +72,7 @@ if [[ -n ${RATES:-} ]]; then
     done
     export RTTY_BENCH_START=/run/first-key
     (
-        until [[ -f $RTTY_BENCH_START ]]; do sleep .005; done
+        first_key
         for step in "${steps[@]}"; do
             sleep "${step%:*}"
             downlink change "${step#*:}"
@@ -79,7 +80,25 @@ if [[ -n ${RATES:-} ]]; then
         done
     ) & changes=$!
 fi
+# Optional outage: seconds after the first key, then its length in seconds.
+if [[ -n ${OUTAGE:-} ]]; then
+    [[ $OUTAGE =~ ^[0-9.]+:[0-9.]+$ ]] || { echo "expected start:seconds, got $OUTAGE" >&2; exit 1; }
+    export RTTY_BENCH_START=/run/first-key
+    (
+        first_key
+        sleep "${OUTAGE%:*}"
+        nft add table inet outage
+        nft add chain inet outage forward '{ type filter hook forward priority 0; policy drop; }'
+        sleep "${OUTAGE#*:}"
+        nft delete table inet outage
+        echo "outage over"
+    ) & outage=$!
+fi
 on "$client" "$@" || status=$?
+if [[ -n ${outage:-} ]] && kill "$outage" 2>/dev/null; then
+    echo 'client exited before the outage was over' >&2
+    status=${status:-1}
+fi
 if [[ -n ${changes:-} ]]; then
     if kill "$changes" 2>/dev/null; then
         echo 'client exited before all downlink changes' >&2

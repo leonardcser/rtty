@@ -24,11 +24,43 @@ pub struct Timing {
     pub times: Vec<f64>,
     /// The latest any key was sent, compared with its schedule
     slip: f64,
-    views: usize,
+    views: Steps,
     trailing: usize,
-    gap: f64,
     incomplete: f64,
-    background: Option<(u32, u32)>,
+    /// Updates that do not depend on keys, and how many there could have been
+    background: Option<(Steps, u32)>,
+}
+
+/// Visible steps of progress
+struct Steps {
+    seen: usize,
+    last: Instant,
+    /// The longest wait for one
+    gap: f64,
+}
+
+impl Steps {
+    fn new(start: Instant) -> Self {
+        Self {
+            seen: 0,
+            last: start,
+            gap: 0.,
+        }
+    }
+
+    fn step(&mut self, now: Instant) {
+        self.wait(now);
+        self.seen += 1;
+        self.last = now;
+    }
+
+    fn wait(&mut self, now: Instant) {
+        self.gap = self.gap.max(ms(self.last, now));
+    }
+}
+
+fn ms(from: Instant, to: Instant) -> f64 {
+    (to - from).as_secs_f64() * 1000.
 }
 
 impl fmt::Display for Timing {
@@ -39,7 +71,7 @@ impl fmt::Display for Timing {
         write!(
             f,
             "p50 {p50:.1} ms, p95 {p95:.1} ms, max {max:.1} ms, ready in {:.0} ms, keys sent up to {:.1} ms late, {} views, longest gap {:.1} ms, incomplete {:.1} ms",
-            self.ready, self.slip, self.views, self.gap, self.incomplete
+            self.ready, self.slip, self.views.seen, self.views.gap, self.incomplete
         )?;
         write!(
             f,
@@ -47,8 +79,11 @@ impl fmt::Display for Timing {
             self.times.last().unwrap(),
             self.trailing
         )?;
-        if let Some((seen, total)) = self.background {
-            write!(f, ", {seen}/{total} background updates")?;
+        if let Some((Steps { seen, gap, .. }, total)) = &self.background {
+            write!(
+                f,
+                ", {seen}/{total} background updates, longest pause {gap:.0} ms"
+            )?;
         }
         Ok(())
     }
@@ -84,6 +119,8 @@ impl vt100::Callbacks for SyncOutput {
 struct Terminal {
     screen: vt100::Parser<SyncOutput>,
     output: mpsc::Receiver<Vec<u8>>,
+    /// Received after the synchronized update that is on screen
+    unpainted: Vec<u8>,
     input: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
 }
@@ -115,25 +152,37 @@ impl Terminal {
                 SyncOutput::default(),
             ),
             output,
+            unpainted: Vec::new(),
             input: pair.master.take_writer()?,
             child,
         })
     }
 
+    /// Process output up to the next paint. Terminals paint at every end of a
+    /// synchronized update, even if the start of another one follows it.
+    fn paint(&mut self) {
+        const END: &[u8] = b"\x1b[?2026l";
+        let end = self.unpainted.windows(END.len()).position(|w| w == END);
+        let next = end.map_or(self.unpainted.len(), |at| at + END.len());
+        self.screen.process(&self.unpainted[..next]);
+        self.unpainted.drain(..next);
+    }
+
     /// Process the next output. False if there was none before the deadline.
     fn update(&mut self, deadline: Instant) -> Result<bool> {
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match self.output.recv_timeout(wait) {
-            Ok(bytes) => {
-                self.screen.process(&bytes);
-                Ok(true)
-            }
-            Err(RecvTimeoutError::Timeout) => Ok(false),
-            Err(RecvTimeoutError::Disconnected) => {
-                let screen = self.screen.screen().contents();
-                anyhow::bail!("client exited early: {}", screen.trim())
+        if self.unpainted.is_empty() {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match self.output.recv_timeout(wait) {
+                Ok(bytes) => self.unpainted = bytes,
+                Err(RecvTimeoutError::Timeout) => return Ok(false),
+                Err(RecvTimeoutError::Disconnected) => {
+                    let screen = self.screen.screen().contents();
+                    anyhow::bail!("client exited early: {}", screen.trim())
+                }
             }
         }
+        self.paint();
+        Ok(true)
     }
 
     fn ready(&mut self, workload: &dyn Run, deadline: Instant) -> Result<Instant> {
@@ -195,8 +244,14 @@ impl Drop for Terminal {
     }
 }
 
-pub fn run(cmd: CommandBuilder, workload: &dyn Run, keys: u32, rate: u32) -> Result<Timing> {
-    let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.;
+/// Press `rate` keys per second, with an extra `pause` after the first one.
+pub fn run(
+    cmd: CommandBuilder,
+    workload: &dyn Run,
+    keys: u32,
+    rate: u32,
+    pause: Duration,
+) -> Result<Timing> {
     let launch = Instant::now();
     let mut terminal = Terminal::open(cmd)?;
     let ready = terminal.ready(workload, launch + PATIENCE)?;
@@ -207,25 +262,20 @@ pub fn run(cmd: CommandBuilder, workload: &dyn Run, keys: u32, rate: u32) -> Res
     }
     let period = Duration::from_secs(1) / rate;
     let start = Instant::now();
-    let deadline = start + period * keys + PATIENCE;
+    let due_at = |n: u32| start + period * n + if n > 0 { pause } else { Duration::ZERO };
+    let deadline = due_at(keys) + PATIENCE;
     let mut sent = Vec::new();
     let mut times = Vec::new();
-    let mut views = 0;
+    let mut views = Steps::new(start);
     let mut trailing = 0;
-    let mut last = start;
-    let mut gap = 0_f64;
     let mut incomplete = 0_f64;
     let mut torn_since = None;
     let initial = workload.background(terminal.screen.screen());
     let mut newest = initial;
-    let mut seen = 0;
+    let mut updates = Steps::new(start);
     while times.len() < keys as usize {
         let n = sent.len() as u32;
-        let due = if n < keys {
-            start + period * n
-        } else {
-            deadline
-        };
+        let due = if n < keys { due_at(n) } else { deadline };
         let now = Instant::now();
         if n < keys && now >= due {
             sent.push(now);
@@ -245,7 +295,7 @@ pub fn run(cmd: CommandBuilder, workload: &dyn Run, keys: u32, rate: u32) -> Res
             && Some(tick) > newest
         {
             newest = Some(tick);
-            seen += 1;
+            updates.step(now);
         }
         let Some(visible) = workload
             .visible(terminal.screen.screen())
@@ -259,12 +309,10 @@ pub fn run(cmd: CommandBuilder, workload: &dyn Run, keys: u32, rate: u32) -> Res
         }
         // Several keys can become visible in one update.
         if visible as usize > times.len() {
-            views += 1;
+            views.step(now);
             if n == keys && visible < keys {
                 trailing += 1;
             }
-            gap = gap.max(ms(last, now));
-            last = now;
             times.extend(
                 sent[times.len()..visible as usize]
                     .iter()
@@ -272,10 +320,8 @@ pub fn run(cmd: CommandBuilder, workload: &dyn Run, keys: u32, rate: u32) -> Res
             );
         }
     }
-    let late = sent
-        .iter()
-        .zip(0..)
-        .map(|(&at, n)| ms(start + period * n, at));
+    updates.wait(Instant::now());
+    let late = sent.iter().zip(0..).map(|(&at, n)| ms(due_at(n), at));
     let slip = late.fold(0., f64::max);
     terminal.input.write_all(workload.quit())?;
     terminal.close()?;
@@ -285,11 +331,10 @@ pub fn run(cmd: CommandBuilder, workload: &dyn Run, keys: u32, rate: u32) -> Res
         slip,
         views,
         trailing,
-        gap,
         incomplete,
         background: initial
             .zip(newest)
-            .map(|(first, last)| (seen, last - first)),
+            .map(|(first, last)| (updates, last - first)),
     })
 }
 
@@ -322,12 +367,12 @@ mod tests {
             "-c",
             "stty raw -echo; printf '>'; read -rN3 keys; printf %s \"$keys\"; read -rN1",
         ]);
-        let run = run(cmd, &Held, 3, 20).unwrap();
+        let run = run(cmd, &Held, 3, 5, Duration::ZERO).unwrap();
         assert_eq!(run.times.len(), 3);
-        assert_eq!(run.views, 1);
+        assert_eq!(run.views.seen, 1);
         assert_eq!(run.trailing, 0);
-        assert!(run.times[0] >= 100. && run.times[0] > run.times[1] + 25.);
-        assert!(run.times[1] > run.times[2] + 25.);
+        assert!(run.times[0] > run.times[1] + 100.);
+        assert!(run.times[1] > run.times[2] + 100.);
     }
 
     #[test]
@@ -337,8 +382,8 @@ mod tests {
             "-c",
             "stty raw -echo; printf '>'; read -rN3; printf x; sleep .08; printf xx; read -rN1",
         ]);
-        let run = run(cmd, &Held, 3, 20).unwrap();
-        assert_eq!(run.views, 2);
+        let run = run(cmd, &Held, 3, 20, Duration::ZERO).unwrap();
+        assert_eq!(run.views.seen, 2);
         assert_eq!(run.trailing, 1);
         assert!(run.times[2] >= 70.);
     }
@@ -360,6 +405,20 @@ mod tests {
     }
 
     #[test]
+    fn every_update_is_painted_even_if_the_next_one_has_begun() {
+        let mut cmd = CommandBuilder::new("printf");
+        cmd.arg(r"\033[?2026h>x\033[?2026l\033[?2026h\r>xx\033[?2026l\033[?2026h\r>");
+        let mut terminal = Terminal::open(cmd).unwrap();
+        let mut painted = Vec::new();
+        while let Ok(true) = terminal.update(Instant::now() + PATIENCE) {
+            if !terminal.screen.callbacks().0 {
+                painted.push(terminal.screen.screen().contents());
+            }
+        }
+        assert_eq!(painted, [">x", ">xx"]);
+    }
+
+    #[test]
     fn unrelated_output_does_not_extend_startup() {
         let mut cmd = CommandBuilder::new("sh");
         cmd.args(["-c", "while :; do printf x; done"]);
@@ -372,7 +431,10 @@ mod tests {
     fn a_client_that_exits_early_reports_its_screen() {
         let mut cmd = CommandBuilder::new("sh");
         cmd.args(["-c", "echo no route to host; exit 1"]);
-        let error = run(cmd, &Held, 1, 20).err().unwrap().to_string();
+        let error = run(cmd, &Held, 1, 20, Duration::ZERO)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains("no route to host"), "{error}");
     }
 

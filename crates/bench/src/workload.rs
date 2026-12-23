@@ -2,6 +2,9 @@
 //! way to read from the screen how many of those keys have taken effect.
 mod agent;
 mod busy;
+mod chat;
+mod flood;
+mod fullscreen;
 mod git;
 mod monitor;
 mod nvim;
@@ -32,8 +35,16 @@ pub enum Workload {
     Panels,
     /// Alternate full pages and small selection changes in the same session
     Mixed,
-    /// Press keys while the rest of the screen redraws at 60 Hz
+    /// Press keys in a full-screen program that redraws at 60 Hz
     Busy,
+    /// Type into Neovim in insert mode
+    Insert,
+    /// Move the cursor in Neovim's normal mode
+    Normal,
+    /// Type a prompt while a simulated agent's answer streams above it
+    Chat,
+    /// Interrupt a command that floods the terminal
+    Flood,
 }
 
 pub trait Run {
@@ -48,6 +59,22 @@ pub trait Run {
         None
     }
     fn quit(&self) -> &'static [u8];
+}
+
+/// The nth key when typing text
+fn letter(n: u32) -> &'static [u8] {
+    let index = (n % 26) as usize;
+    &b"abcdefghijklmnopqrstuvwxyz"[index..=index]
+}
+
+/// How many letters were typed, or None if anything else is there too.
+fn only_letters(text: &str) -> Option<u32> {
+    let typed = text.trim();
+    typed
+        .bytes()
+        .zip(0..)
+        .all(|(byte, n)| [byte] == letter(n))
+        .then_some(typed.len() as u32)
 }
 
 impl Workload {
@@ -67,6 +94,10 @@ impl Workload {
                 mixed: matches!(self, Self::Mixed),
             }),
             Self::Busy => Box::new(busy::Animation),
+            Self::Insert => Box::new(nvim::Insert::new(keys)?),
+            Self::Normal => Box::new(nvim::Normal::new(keys)?),
+            Self::Chat => Box::new(chat::Chat::new(keys)?),
+            Self::Flood => Box::new(flood::Flood),
         })
     }
 }
